@@ -1,7 +1,8 @@
-use std::path::Path;
+// Keep the upstream modules and tests at the crate root.
+#[cfg(target_os = "linux")]
+include!("collector.rs");
 
-pub const BUILD_INFO: &str = include_str!(concat!(env!("OUT_DIR"), "/build_info.json"));
-
-pub fn run(_output: &Path, _extended: bool) -> Result<i32, String> {
-    Err("KernelDump collector is not connected".into())
+#[cfg(not(target_os = "linux"))]
+pub fn run(_output: &std::path::Path, _extended: bool) -> Result<i32, String> {
+    Err("collection requires Linux".into())
 }

@@ -109,7 +109,13 @@ fn run(args: &[&str]) -> Result<i32, String> {
                 Ok(1)
             }
         },
-        Mode::Kernel => kerneldump::run(&output, extended),
+        Mode::Kernel => match kerneldump::run(&output, extended) {
+            Ok(code) => Ok(code),
+            Err(error) => {
+                eprintln!("kerneldump: {error}");
+                Ok(1)
+            }
+        },
     }
 }
 

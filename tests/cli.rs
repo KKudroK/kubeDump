@@ -117,10 +117,17 @@ fn validates_output_and_reaches_distinct_entrypoints() {
     }
     #[cfg(not(target_os = "linux"))]
     expect_error(&args, "PodDump: collection requires Linux");
-    expect_error(
-        &["__kernel", "--output", output, "--extended"],
-        "KernelDump collector is not connected",
-    );
+    let kernel_output = new.join("kernel");
+    let kernel_args = [
+        "__kernel",
+        "--output",
+        kernel_output.to_str().unwrap(),
+        "--extended",
+    ];
+    #[cfg(target_os = "linux")]
+    expect_error(&kernel_args, "kerneldump: No such file or directory");
+    #[cfg(not(target_os = "linux"))]
+    expect_error(&kernel_args, "kerneldump: collection requires Linux");
     assert!(!new.exists());
 }
 
