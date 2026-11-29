@@ -12,7 +12,10 @@ fn run(args: &[&str]) -> Output {
 }
 
 fn expect_error(args: &[&str], expected: &str) {
-    let output = run(args);
+    assert_error(run(args), args, expected);
+}
+
+fn assert_error(output: Output, args: &[&str], expected: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
     assert!(output.stdout.is_empty(), "{args:?}: unexpected stdout");
@@ -94,14 +97,26 @@ fn validates_output_and_reaches_distinct_entrypoints() {
         &["--pod", UID, "--output", output, "--extended"],
         "collection coordinator is not connected",
     );
-    expect_error(
-        &[
-            "__pod",
-            &format!("--pod={UID}"),
-            &format!("--output={output}"),
-        ],
-        "PodDump collector is not connected",
-    );
+    let pod_arg = format!("--pod={UID}");
+    let output_arg = format!("--output={output}");
+    let args = ["__pod", &pod_arg, &output_arg];
+    #[cfg(target_os = "linux")]
+    {
+        let cgroup = dir.join("cgroup");
+        let pod_root = cgroup.join("kubepods").join(format!("pod{UID}"));
+        fs::create_dir_all(&pod_root).unwrap();
+        fs::write(cgroup.join("cgroup.controllers"), b"").unwrap();
+        fs::write(pod_root.join("cgroup.procs"), b"").unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_kubedump"))
+            .args(args)
+            .env("PODDUMP_CGROUP_ROOT", cgroup)
+            .env("PODDUMP_RUNTIME_DIR", dir.join("runtime"))
+            .output()
+            .unwrap();
+        assert_error(result, &args, "PodDump: Pod cgroup has no live processes");
+    }
+    #[cfg(not(target_os = "linux"))]
+    expect_error(&args, "PodDump: collection requires Linux");
     expect_error(
         &["__kernel", "--output", output, "--extended"],
         "KernelDump collector is not connected",

@@ -1,10 +1,13 @@
-mod identity;
+#![recursion_limit = "256"]
 
-pub use identity::valid_uid;
-use std::path::Path;
+mod uid;
+pub use uid::valid_uid;
 
-pub const BUILD_INFO: &str = include_str!(concat!(env!("OUT_DIR"), "/build_info.json"));
+// Keep the upstream modules and their tests at the crate root.
+#[cfg(target_os = "linux")]
+include!("collector.rs");
 
-pub fn run(_uid: &str, _output: &Path) -> Result<i32, String> {
-    Err("PodDump collector is not connected".into())
+#[cfg(not(target_os = "linux"))]
+pub fn run(_uid: &str, _output: &std::path::Path) -> Result<i32, String> {
+    Err("collection requires Linux".into())
 }

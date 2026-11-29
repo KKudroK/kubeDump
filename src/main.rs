@@ -102,7 +102,13 @@ fn run(args: &[&str]) -> Result<i32, String> {
     check_new_output(&output)?;
     match mode {
         Mode::Public => Err("collection coordinator is not connected".into()),
-        Mode::Pod => poddump::run(&pod.ok_or("--pod is required")?, &output),
+        Mode::Pod => match poddump::run(&pod.ok_or("--pod is required")?, &output) {
+            Ok(code) => Ok(code),
+            Err(error) => {
+                eprintln!("PodDump: {error}");
+                Ok(1)
+            }
+        },
         Mode::Kernel => kerneldump::run(&output, extended),
     }
 }
