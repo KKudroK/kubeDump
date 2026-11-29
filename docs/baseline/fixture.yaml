@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubedump-baseline
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: memory-fixture
+  namespace: kubedump-baseline
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: fixture
+      image: docker.io/library/python@sha256:f06d01d4ba3f8ad5af45a3ec87df19c1d317d8e8961edc0fabda61811af6f7cf
+      imagePullPolicy: IfNotPresent
+      command:
+        - python3
+        - -u
+        - -c
+        - |
+          import ctypes
+          import json
+          import mmap
+          import os
+          import random
+          import time
+
+          private = mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE)
+          private[:] = random.Random(43102).randbytes(len(private))
+          address = ctypes.addressof(ctypes.c_char.from_buffer(private))
+          with open("/dev/shm/kubedump-baseline.bin", "x+b", buffering=0) as file:
+              file.write(random.Random(43103).randbytes(4096))
+              print(json.dumps({"address": address, "inode": os.fstat(file.fileno()).st_ino}))
+              while True:
+                  time.sleep(60)

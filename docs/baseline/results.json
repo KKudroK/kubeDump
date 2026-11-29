@@ -1,0 +1,66 @@
+{
+  "environment": {
+    "arch": "x86_64",
+    "kernel": "6.8.0-142-generic",
+    "k3s": "v1.36.5+k3s1",
+    "storage": "ext4",
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "fixture_image": "docker.io/library/python@sha256:f06d01d4ba3f8ad5af45a3ec87df19c1d317d8e8961edc0fabda61811af6f7cf"
+  },
+  "collectors": {
+    "poddump": {
+      "revision": "75035bb0825788e7a7aff68ec61a767334364ce8",
+      "version": "0.5.0",
+      "target": "x86_64-unknown-linux-musl",
+      "sha256": "00091174649c2f794de37d524b993361e4e136bffc122c8a8228977ce16982ab",
+      "tests_passed": 94,
+      "tests_failed": 0
+    },
+    "kerneldump": {
+      "revision": "50a3e6d0ff62ad32bc75cc7cdf122a68d787de4b",
+      "version": "1.4.0",
+      "target": "x86_64-unknown-linux-musl",
+      "sha256": "bde2a6b69ccb62c6bbe0a4954d54835fc6e8533678e0c3953708d4b79c72c003",
+      "tests_passed": 105,
+      "tests_failed": 0
+    }
+  },
+  "cli_exit_codes": {
+    "kernel-default": 0,
+    "kernel-duplicate-extended": 1,
+    "kernel-existing-output": 1,
+    "kernel-extended": 0,
+    "kernel-help": 0,
+    "kernel-missing-output": 1,
+    "kernel-version": 0,
+    "pod-capture": 0,
+    "pod-existing-output": 1,
+    "pod-help": 0,
+    "pod-invalid-uid": 1,
+    "pod-live-identity": 0,
+    "pod-missing-output": 1,
+    "pod-unknown-uid": 1,
+    "pod-version": 0
+  },
+  "captures": {
+    "pod": {
+      "status": "complete",
+      "core_hashes_verified": 2,
+      "fixture_bytes": 4096
+    },
+    "kernel": {
+      "default": {
+        "status": "complete_for_policy",
+        "selected_ranges": 2788,
+        "payload_bytes": 383352832,
+        "linked_tmpfs_matches": 0
+      },
+      "extended": {
+        "status": "complete_for_policy",
+        "selected_ranges": 2553,
+        "payload_bytes": 363659264,
+        "linked_tmpfs_matches": 1
+      }
+    }
+  }
+}
