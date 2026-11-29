@@ -93,6 +93,18 @@ fn wait_for(mut child: Child) -> io::Result<ExitStatus> {
     }
 }
 
+fn start_if_active<T>(
+    cancelled: impl Fn() -> bool,
+    announce: impl FnOnce(),
+    start: impl FnOnce() -> T,
+) -> Option<T> {
+    if cancelled() {
+        return None;
+    }
+    announce();
+    if cancelled() { None } else { Some(start()) }
+}
+
 pub fn collect(uid: &str, output: &Path, extended: bool) -> Result<(OutputDir, Outcomes), String> {
     install_signals().map_err(|error| format!("install cancellation handlers: {error}"))?;
     let root = OutputDir::create(output)
@@ -121,15 +133,15 @@ pub fn collect(uid: &str, output: &Path, extended: bool) -> Result<(OutputDir, O
                     "[2/2] KernelDump"
                 }
             };
-            if cancellation().is_some() {
-                return None;
-            }
-            eprintln!("{label}");
-            Some(
-                command
-                    .spawn()
-                    .map_err(WorkerError::Launch)
-                    .and_then(|child| wait_for(child).map_err(WorkerError::Wait)),
+            start_if_active(
+                || cancellation().is_some(),
+                || eprintln!("{label}"),
+                || {
+                    command
+                        .spawn()
+                        .map_err(WorkerError::Launch)
+                        .and_then(|child| wait_for(child).map_err(WorkerError::Wait))
+                },
             )
         },
     );
@@ -211,5 +223,18 @@ mod tests {
             },
         );
         assert!(outcomes.kernel.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_announcement_prevents_spawn() {
+        let cancelled = Cell::new(false);
+        assert!(
+            start_if_active(
+                || cancelled.get(),
+                || cancelled.set(true),
+                || panic!("worker started after cancellation during its announcement"),
+            )
+            .is_none()
+        );
     }
 }
