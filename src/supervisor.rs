@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+const FINALIZING: i32 = -1;
 static CANCELLED_BY: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn cancel(signal: i32) {
@@ -30,8 +31,20 @@ fn install_signals() -> io::Result<()> {
 
 pub fn cancellation() -> Option<i32> {
     match CANCELLED_BY.load(Ordering::SeqCst) {
-        0 => None,
+        0 | FINALIZING => None,
         signal => Some(signal),
+    }
+}
+
+/// Claim completion after staging is durable, before publishing the result.
+pub fn finalize_cancellation() -> Option<i32> {
+    seal_cancellation(&CANCELLED_BY)
+}
+
+fn seal_cancellation(value: &AtomicI32) -> Option<i32> {
+    match value.compare_exchange(0, FINALIZING, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) | Err(FINALIZING) => None,
+        Err(signal) => Some(signal),
     }
 }
 
@@ -148,25 +161,22 @@ pub fn collect(uid: &str, output: &Path, extended: bool) -> Result<(OutputDir, O
     Ok((root, outcomes))
 }
 
-pub fn run(uid: &str, output: &Path, extended: bool) -> Result<i32, String> {
-    let (_root, outcomes) = collect(uid, output, extended)?;
-    if let Some(signal) = cancellation() {
-        return Ok(128 + signal);
-    }
-    for (name, outcome) in [("PodDump", outcomes.pod), ("KernelDump", outcomes.kernel)] {
-        match outcome {
-            Some(Err(WorkerError::Launch(error))) => eprintln!("kubedump: launch {name}: {error}"),
-            Some(Err(WorkerError::Wait(error))) => eprintln!("kubedump: wait for {name}: {error}"),
-            _ => (),
-        }
-    }
-    Err("run result publication is not connected".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, os::unix::process::ExitStatusExt};
+
+    #[test]
+    fn cancellation_and_result_commit_have_a_single_boundary() {
+        let pending = AtomicI32::new(libc::SIGINT);
+        assert_eq!(seal_cancellation(&pending), Some(libc::SIGINT));
+        let open = AtomicI32::new(0);
+        assert_eq!(seal_cancellation(&open), None);
+        assert_eq!(
+            open.compare_exchange(0, libc::SIGTERM, Ordering::SeqCst, Ordering::SeqCst),
+            Err(FINALIZING)
+        );
+    }
 
     #[test]
     fn kernel_runs_after_pod_error_and_signal() {

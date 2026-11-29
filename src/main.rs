@@ -1,4 +1,8 @@
 #[cfg(target_os = "linux")]
+mod evidence;
+#[cfg(target_os = "linux")]
+mod report;
+#[cfg(target_os = "linux")]
 mod supervisor;
 
 use std::{
@@ -107,7 +111,7 @@ fn run(args: &[&str]) -> Result<i32, String> {
         Mode::Public => {
             #[cfg(target_os = "linux")]
             {
-                supervisor::run(&pod.ok_or("--pod is required")?, &output, extended)
+                report::run(&pod.ok_or("--pod is required")?, &output, extended)
             }
             #[cfg(not(target_os = "linux"))]
             {

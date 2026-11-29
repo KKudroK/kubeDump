@@ -20,6 +20,8 @@ kerneldump = { path = "crates/kerneldump" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [profile.release]
 lto = true
