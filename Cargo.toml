@@ -18,6 +18,9 @@ sha2 = "0.10.9"
 poddump = { path = "crates/poddump" }
 kerneldump = { path = "crates/kerneldump" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [profile.release]
 lto = true
 codegen-units = 1

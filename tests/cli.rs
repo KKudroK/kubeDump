@@ -93,10 +93,18 @@ fn validates_output_and_reaches_distinct_entrypoints() {
 
     let new = dir.join("new");
     let output = new.to_str().unwrap();
-    expect_error(
-        &["--pod", UID, "--output", output, "--extended"],
-        "collection coordinator is not connected",
-    );
+    let nested = new.join("run");
+    let public_args = [
+        "--pod",
+        UID,
+        "--output",
+        nested.to_str().unwrap(),
+        "--extended",
+    ];
+    #[cfg(target_os = "linux")]
+    expect_error(&public_args, "create output directory");
+    #[cfg(not(target_os = "linux"))]
+    expect_error(&public_args, "collection requires Linux");
     let pod_arg = format!("--pod={UID}");
     let output_arg = format!("--output={output}");
     let args = ["__pod", &pod_arg, &output_arg];

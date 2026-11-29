@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod supervisor;
+
 use std::{
     env, fs,
     io::ErrorKind,
@@ -101,7 +104,16 @@ fn run(args: &[&str]) -> Result<i32, String> {
     let output = output.ok_or("--output is required")?;
     check_new_output(&output)?;
     match mode {
-        Mode::Public => Err("collection coordinator is not connected".into()),
+        Mode::Public => {
+            #[cfg(target_os = "linux")]
+            {
+                supervisor::run(&pod.ok_or("--pod is required")?, &output, extended)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("collection requires Linux".into())
+            }
+        }
         Mode::Pod => match poddump::run(&pod.ok_or("--pod is required")?, &output) {
             Ok(code) => Ok(code),
             Err(error) => {
