@@ -76,7 +76,10 @@ name = "kubedump"
 version = "0.1.0"
 dependencies = [
  "kerneldump",
+ "libc",
  "poddump",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
