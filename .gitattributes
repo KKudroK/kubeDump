@@ -1,0 +1,2 @@
+# Cargo verifies the exact upstream bytes.
+vendor/** -text whitespace=cr-at-eol
