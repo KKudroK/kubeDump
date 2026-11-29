@@ -6,7 +6,7 @@ use kerneldump::{OutputDir, publish_file, remove_owned};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Seek, Write},
+    io::{self, BufReader, Seek, Write},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
 };
@@ -106,7 +106,7 @@ fn worker_dir(root: &Path, kind: &str) -> Option<PathBuf> {
 fn manifest(dir: Option<&Path>) -> Option<Value> {
     let file = open_file(&dir?.join("manifest.json")).ok()?;
     // Preserve the path even when the published file cannot be decoded.
-    Some(serde_json::from_reader(file).unwrap_or(Value::Null))
+    Some(serde_json::from_reader(BufReader::new(file)).unwrap_or(Value::Null))
 }
 
 fn result(
