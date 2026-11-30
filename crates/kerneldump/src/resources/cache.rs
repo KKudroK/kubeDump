@@ -15,6 +15,7 @@ const MAX_MAPLE_NODE_SLOTS: usize = 64;
 const MAX_MAPLE_NODE_BYTES: usize = 512;
 const MAX_MAPLE_RETRIES: usize = 8;
 const MAX_MAPLE_DEPTH: usize = 16;
+const MAPLE_PARENT_MISMATCH: &str = "Maple parent mismatch";
 const XA_RETRY_ENTRY: u64 = (256 << 2) | 2;
 const XA_ZERO_ENTRY: u64 = (257 << 2) | 2;
 const MAX_VMAS_PER_MM: usize = 65_536;
@@ -91,9 +92,6 @@ fn buf_check(address: u64, off: usize, size: usize, buf: &[u8]) -> Result<Check>
 }
 
 fn maple_parent_matches(parent_val: u64, expected: ExpectedParent) -> bool {
-    if parent_val == 0 {
-        return true;
-    }
     match expected {
         ExpectedParent::Root { mt_addr } => {
             (parent_val & 1) != 0 && (parent_val & !1) == mt_addr
@@ -1050,7 +1048,7 @@ impl Scan<'_, '_> {
             return Ok(MapleStep::Mutated("Maple tree changed during discovery"));
         }
         if !maple_parent_matches(p_before, expected_parent) {
-            return Ok(MapleStep::Mutated("Maple tree changed during discovery"));
+            return Ok(MapleStep::Suspect(MAPLE_PARENT_MISMATCH));
         }
         let b = &before[..n];
         let count = match kind {
@@ -1146,6 +1144,35 @@ impl Scan<'_, '_> {
             }
         }
         Ok(false)
+    }
+    // Return to the traversal retry loop only when a change was observed.
+    fn retry_changed_maple_path(
+        &self,
+        mm: u64,
+        layout: MapleLayout,
+        root: u64,
+        ancestors: &[MapleAncestor],
+        (address, kind, bytes): (u64, u64, &[u8]),
+        reason: &'static str,
+    ) -> Result<()> {
+        let current = if kind <= 3 {
+            let fields = self.maple_kind_fields(kind, layout.node_size)?;
+            Some((address, fields, bytes))
+        } else {
+            None
+        };
+        // A parent can be relinked after its new ancestor is published.
+        let checks = if reason == MAPLE_PARENT_MISMATCH {
+            MAX_MAPLE_RETRIES
+        } else {
+            1
+        };
+        for _ in 0..checks {
+            if self.confirm_maple_mutation(mm, layout, root, ancestors, current)? {
+                return Ok(());
+            }
+        }
+        Err(reason.into())
     }
     fn collect_mm_vmas_maple(&self, mm: u64) -> Result<Vec<u64>> {
         let mut children = Vec::with_capacity(MAX_MAPLE_NODE_SLOTS);
@@ -1261,17 +1288,16 @@ impl Scan<'_, '_> {
                         continue 'retry;
                     }
                     MapleStep::Suspect(reason) => {
-                        let current = if kind <= 3 {
-                            let kf = self.maple_kind_fields(kind, layout.node_size)?;
-                            Some((address, kf, &before[..layout.node_size]))
-                        } else {
-                            None
-                        };
-                        if self.confirm_maple_mutation(mm, layout, root, &ancestors, current)? {
-                            last_mutation = "Maple tree changed during discovery";
-                            continue 'retry;
-                        }
-                        return Err(reason.into());
+                        self.retry_changed_maple_path(
+                            mm,
+                            layout,
+                            root,
+                            &ancestors,
+                            (address, kind, &before[..layout.node_size]),
+                            reason,
+                        )?;
+                        last_mutation = "Maple tree changed during discovery";
+                        continue 'retry;
                     }
                     MapleStep::Consistent { count, kf } => {
                         if depth >= MAX_MAPLE_DEPTH {
@@ -1428,23 +1454,16 @@ impl Scan<'_, '_> {
                         continue 'retry;
                     }
                     MapleStep::Suspect(reason) => {
-                        let current = if kind <= 3 {
-                            let kf = self.maple_kind_fields(kind, layout.node_size)?;
-                            Some((address, kf, &before[..layout.node_size]))
-                        } else {
-                            None
-                        };
-                        if self.confirm_maple_mutation(
+                        self.retry_changed_maple_path(
                             mm,
                             layout,
                             root_entry,
                             &ancestors,
-                            current,
-                        )? {
-                            last_mutation = "Maple tree changed during discovery";
-                            continue 'retry;
-                        }
-                        return Err(reason.into());
+                            (address, kind, &before[..layout.node_size]),
+                            reason,
+                        )?;
+                        last_mutation = "Maple tree changed during discovery";
+                        continue 'retry;
                     }
                     MapleStep::Consistent { count, kf } => {
                         let b = &before[..layout.node_size];

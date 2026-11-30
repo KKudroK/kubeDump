@@ -290,6 +290,7 @@ fn pure_btf_scan_mm_discovers_memfd_and_cow_and_excludes_linked_tmpfs() {
     put(TASK1 + 16, MM1);
     // Maple leaf node (kind=1 -> (1<<3)|2) holding memfd VMA, linked tmpfs VMA, and COW exec VMA.
     put(MM1, node | (1 << 3) | 2);
+    put(node, MM1 | 1);
     put(node + 8, 0x10fff); // pivot[0]
     put(node + 16, 0x20fff); // pivot[1]
     put(node + 8 + 120, VMA1); // slot[0]
