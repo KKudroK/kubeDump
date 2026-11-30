@@ -12,8 +12,116 @@ const MAX_NS: u64 = 5_000_000_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MAPLE_WALK_NODES: usize = 4096;
 const MAX_MAPLE_NODE_SLOTS: usize = 64;
+const MAX_MAPLE_NODE_BYTES: usize = 512;
+const MAX_MAPLE_RETRIES: usize = 8;
+const MAX_MAPLE_DEPTH: usize = 16;
+const XA_RETRY_ENTRY: u64 = (256 << 2) | 2;
+const XA_ZERO_ENTRY: u64 = (257 << 2) | 2;
 const MAX_VMAS_PER_MM: usize = 65_536;
 const MAX_REVERSE_VMAS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct MapleKindFields {
+    slots_off: usize,
+    pivots_off: usize,
+    meta_end: Option<Field>,
+    max: usize,
+    is_arange: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MapleLayout {
+    node_size: usize,
+    parent: Field,
+    mt_offset: u64,
+    ma_root_field: Field,
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedParent {
+    Root { mt_addr: u64 },
+    Child { parent_addr: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct MapleAncestor {
+    address: u64,
+    kind: u64,
+    bytes: [u8; MAX_MAPLE_NODE_BYTES],
+}
+
+enum MapleStep {
+    Consistent {
+        count: usize,
+        kf: MapleKindFields,
+    },
+    Mutated(&'static str),
+    Suspect(&'static str),
+}
+
+fn buf_uint(buf: &[u8], off: usize, n: usize) -> Result<u64> {
+    let slice = buf
+        .get(off..off.checked_add(n).ok_or("Maple offset overflow")?)
+        .ok_or("Maple node bounds")?;
+    let mut v = [0u8; 8];
+    v[..n].copy_from_slice(slice);
+    Ok(u64::from_le_bytes(v))
+}
+
+fn buf_field(buf: &[u8], f: Field) -> Result<u64> {
+    let off = usize::try_from(f.offset).map_err(|_| "Maple offset overflow")?;
+    let slice = buf
+        .get(off..off.checked_add(f.size).ok_or("Maple offset overflow")?)
+        .ok_or("Maple node bounds")?;
+    f.value(slice)
+}
+
+fn buf_check(address: u64, off: usize, size: usize, buf: &[u8]) -> Result<Check> {
+    let bytes = buf
+        .get(off..off.checked_add(size).ok_or("Maple offset overflow")?)
+        .ok_or("Maple node bounds")?
+        .to_vec();
+    Ok(Check {
+        address: address
+            .checked_add(off as u64)
+            .ok_or("Maple offset overflow")?,
+        bytes,
+        mask: None,
+    })
+}
+
+fn maple_parent_matches(parent_val: u64, expected: ExpectedParent) -> bool {
+    if parent_val == 0 {
+        return true;
+    }
+    match expected {
+        ExpectedParent::Root { mt_addr } => {
+            (parent_val & 1) != 0 && (parent_val & !1) == mt_addr
+        }
+        ExpectedParent::Child { parent_addr } => {
+            (parent_val & 1) == 0 && (parent_val & !255) == parent_addr
+        }
+    }
+}
+
+fn maple_routing_equal(layout: MapleLayout, kf: MapleKindFields, a: &[u8], b: &[u8]) -> bool {
+    if !kf.is_arange {
+        return a == b;
+    }
+    let p_off = layout.parent.offset as usize;
+    let p_end = p_off + layout.parent.size;
+    let Some(me) = kf.meta_end else {
+        return a == b;
+    };
+    let me_off = me.offset as usize;
+    let me_end = me_off + me.size;
+    let piv_end = kf.pivots_off + (kf.max - 1) * 8;
+    let slot_end = kf.slots_off + kf.max * 8;
+    a.get(p_off..p_end) == b.get(p_off..p_end)
+        && a.get(me_off..me_end) == b.get(me_off..me_end)
+        && a.get(kf.pivots_off..piv_end) == b.get(kf.pivots_off..piv_end)
+        && a.get(kf.slots_off..slot_end) == b.get(kf.slots_off..slot_end)
+}
 
 struct XaWalkCtx<'a> {
     file: u64,
@@ -827,189 +935,591 @@ impl Scan<'_, '_> {
         }
         Ok(vmas)
     }
-    fn maple_uint_opt(
-        &self,
-        address: u64,
-        n: usize,
-        checks: Option<&mut Vec<Check>>,
-    ) -> Result<u64> {
-        match checks {
-            Some(c) => self.checked_uint(address, n, c),
-            None => self.live.uint(address, n),
+    fn maple_layout(&self) -> Result<MapleLayout> {
+        let node_size = self.btf.size("maple_node")?;
+        if !(64..=MAX_MAPLE_NODE_BYTES).contains(&node_size) {
+            return Err("unsupported Maple node".into());
         }
+        let parent = self.field("maple_node", "parent")?;
+        if parent.offset as usize + parent.size > node_size {
+            return Err("Maple node bounds".into());
+        }
+        let ma_root_field = self.field("mm_struct", "mm_mt.ma_root")?;
+        let mt_offset = if let Ok(f) = self.field("mm_struct", "mm_mt") {
+            f.offset
+        } else {
+            let rel = self.field("maple_tree", "ma_root")?;
+            ma_root_field
+                .offset
+                .checked_sub(rel.offset)
+                .ok_or("Maple offset overflow")?
+        };
+        Ok(MapleLayout {
+            node_size,
+            parent,
+            mt_offset,
+            ma_root_field,
+        })
     }
-    fn maple_field_opt(
-        &self,
-        address: u64,
-        t: &'static str,
-        n: &'static str,
-        checks: Option<&mut Vec<Check>>,
-    ) -> Result<u64> {
-        match checks {
-            Some(c) => self.checked_field(address, t, n, c),
-            None => self.value(address, t, n),
-        }
-    }
-    fn maple_node_meta(
-        &self,
-        address: u64,
-        kind: u64,
-        hi: u64,
-        mut checks: Option<&mut Vec<Check>>,
-    ) -> Result<(u64, u64, usize)> {
-        if self.maple_field_opt(address, "maple_node", "parent", checks.as_deref_mut())? & !255
-            == address
-        {
-            return Err("retired Maple node".into());
-        }
-        let (slots, pivots, count) = match kind {
+    fn maple_kind_fields(&self, kind: u64, node_size: usize) -> Result<MapleKindFields> {
+        match kind {
             0 => {
                 let s = self.field("maple_node", "slot")?;
-                (s.offset, 0, s.size / 8)
+                let max = s.size / 8;
+                if !(1..=MAX_MAPLE_NODE_SLOTS).contains(&max)
+                    || s.offset as usize + max * 8 > node_size
+                {
+                    return Err("Maple slots".into());
+                }
+                Ok(MapleKindFields {
+                    slots_off: s.offset as usize,
+                    pivots_off: 0,
+                    meta_end: None,
+                    max,
+                    is_arange: false,
+                })
             }
             1 | 2 => {
                 let s = self.field("maple_node", "mr64.slot")?;
-                let p = self.off("maple_node", "mr64.pivot")?;
+                let p = self.field("maple_node", "mr64.pivot")?;
+                let meta_end = self.field("maple_node", "mr64.meta.end")?;
                 let max = s.size / 8;
-                if !(2..=MAX_MAPLE_NODE_SLOTS).contains(&max) {
+                if !(2..=MAX_MAPLE_NODE_SLOTS).contains(&max)
+                    || s.offset as usize + max * 8 > node_size
+                    || p.offset as usize + (max - 1) * 8 > node_size
+                    || meta_end.offset as usize + meta_end.size > node_size
+                {
                     return Err("Maple slots".into());
                 }
-                let last = self.maple_uint_opt(
-                    address + p + (max as u64 - 2) * 8,
-                    8,
-                    checks.as_deref_mut(),
-                )?;
-                let count = if last == 0 {
-                    self.maple_field_opt(
-                        address,
-                        "maple_node",
-                        "mr64.meta.end",
-                        checks.as_deref_mut(),
-                    )? as usize
-                        + 1
-                } else if last == hi {
-                    max - 1
-                } else {
-                    max
-                };
-                if count > max {
-                    return Err("Maple slot bounds".into());
-                }
-                (s.offset, p, count)
+                Ok(MapleKindFields {
+                    slots_off: s.offset as usize,
+                    pivots_off: p.offset as usize,
+                    meta_end: Some(meta_end),
+                    max,
+                    is_arange: false,
+                })
             }
             3 => {
                 let s = self.field("maple_node", "ma64.slot")?;
-                let count = self.maple_field_opt(address, "maple_node", "ma64.meta.end", checks)?
-                    as usize
-                    + 1;
-                if count > s.size / 8 {
-                    return Err("Maple allocation bounds".into());
+                let p = self.field("maple_node", "ma64.pivot")?;
+                let meta_end = self.field("maple_node", "ma64.meta.end")?;
+                let max = s.size / 8;
+                if !(2..=MAX_MAPLE_NODE_SLOTS).contains(&max)
+                    || s.offset as usize + max * 8 > node_size
+                    || p.offset as usize + (max - 1) * 8 > node_size
+                    || meta_end.offset as usize + meta_end.size > node_size
+                {
+                    return Err("Maple slots".into());
                 }
-                (s.offset, self.off("maple_node", "ma64.pivot")?, count)
+                Ok(MapleKindFields {
+                    slots_off: s.offset as usize,
+                    pivots_off: p.offset as usize,
+                    meta_end: Some(meta_end),
+                    max,
+                    is_arange: true,
+                })
             }
-            _ => return Err("unsupported Maple node".into()),
+            _ => Err("unsupported Maple node".into()),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn read_maple_node(
+        &self,
+        layout: MapleLayout,
+        address: u64,
+        kind: u64,
+        lo: u64,
+        hi: u64,
+        expected_parent: ExpectedParent,
+        before: &mut [u8; MAX_MAPLE_NODE_BYTES],
+        after: &mut [u8; MAX_MAPLE_NODE_BYTES],
+    ) -> Result<MapleStep> {
+        if kind > 3 {
+            return Ok(MapleStep::Suspect("unsupported Maple node"));
+        }
+        let kf = self.maple_kind_fields(kind, layout.node_size)?;
+        let n = layout.node_size;
+        self.live.read_into(address, &mut before[..n])?;
+        self.live.read_into(address, &mut after[..n])?;
+        let p_before = buf_field(&before[..n], layout.parent)?;
+        let p_after = buf_field(&after[..n], layout.parent)?;
+        if (p_before & !255) == address || (p_after & !255) == address {
+            return Ok(MapleStep::Mutated("retired Maple node"));
+        }
+        if !maple_routing_equal(layout, kf, &before[..n], &after[..n]) {
+            return Ok(MapleStep::Mutated("Maple tree changed during discovery"));
+        }
+        if !maple_parent_matches(p_before, expected_parent) {
+            return Ok(MapleStep::Mutated("Maple tree changed during discovery"));
+        }
+        let b = &before[..n];
+        let count = match kind {
+            0 => kf.max,
+            1 | 2 => {
+                let last = buf_uint(b, kf.pivots_off + (kf.max - 2) * 8, 8)?;
+                let meta_end = buf_field(b, kf.meta_end.unwrap())? as usize;
+                let c = if last == 0 {
+                    if meta_end >= kf.max - 1 || (meta_end == kf.max - 2 && hi != 0) {
+                        return Ok(MapleStep::Suspect("Maple slot bounds"));
+                    }
+                    meta_end + 1
+                } else if last == hi {
+                    kf.max - 1
+                } else {
+                    kf.max
+                };
+                if c > kf.max {
+                    return Ok(MapleStep::Suspect("Maple slot bounds"));
+                }
+                c
+            }
+            3 => {
+                let c = buf_field(b, kf.meta_end.unwrap())? as usize + 1;
+                if c > kf.max {
+                    return Ok(MapleStep::Suspect("Maple allocation bounds"));
+                }
+                c
+            }
+            _ => return Ok(MapleStep::Suspect("unsupported Maple node")),
         };
         if count == 0 || count > MAX_MAPLE_NODE_SLOTS {
-            return Err("Maple count".into());
+            return Ok(MapleStep::Suspect("Maple count"));
         }
-        Ok((slots, pivots, count))
+        if kind == 0 {
+            if lo > hi {
+                return Ok(MapleStep::Suspect("Maple pivot bounds"));
+            }
+        } else {
+            let mut cur_lo = lo;
+            for i in 0..count {
+                if i + 1 < count {
+                    let upper = buf_uint(b, kf.pivots_off + i * 8, 8)?;
+                    if upper < cur_lo || upper >= hi {
+                        return Ok(MapleStep::Suspect("Maple pivot bounds"));
+                    }
+                    let Some(next_lo) = upper.checked_add(1) else {
+                        return Ok(MapleStep::Suspect("Maple index overflow"));
+                    };
+                    cur_lo = next_lo;
+                } else if count < kf.max {
+                    let end_piv = buf_uint(b, kf.pivots_off + i * 8, 8)?;
+                    if end_piv != 0 && end_piv != hi {
+                        return Ok(MapleStep::Suspect("Maple pivot bounds"));
+                    }
+                }
+            }
+        }
+        Ok(MapleStep::Consistent { count, kf })
+    }
+    fn confirm_maple_mutation(
+        &self,
+        mm: u64,
+        layout: MapleLayout,
+        root_entry: u64,
+        ancestors: &[MapleAncestor],
+        current: Option<(u64, MapleKindFields, &[u8])>,
+    ) -> Result<bool> {
+        let mut rbuf = [0u8; 8];
+        let f = layout.ma_root_field;
+        self.live
+            .read_into(mm.checked_add(f.offset).ok_or("field overflow")?, &mut rbuf[..f.size])?;
+        if f.value(&rbuf[..f.size])? != root_entry {
+            return Ok(true);
+        }
+        let n = layout.node_size;
+        let mut recheck = [0u8; MAX_MAPLE_NODE_BYTES];
+        for anc in ancestors {
+            let kf = self.maple_kind_fields(anc.kind, n)?;
+            self.live.read_into(anc.address, &mut recheck[..n])?;
+            let p = buf_field(&recheck[..n], layout.parent)?;
+            if (p & !255) == anc.address
+                || !maple_routing_equal(layout, kf, &anc.bytes[..n], &recheck[..n])
+            {
+                return Ok(true);
+            }
+        }
+        if let Some((addr, kf, prev)) = current {
+            self.live.read_into(addr, &mut recheck[..n])?;
+            let p = buf_field(&recheck[..n], layout.parent)?;
+            if (p & !255) == addr || !maple_routing_equal(layout, kf, &prev[..n], &recheck[..n]) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     fn collect_mm_vmas_maple(&self, mm: u64) -> Result<Vec<u64>> {
-        // A heap allocation can change our own Maple Tree during the walk.
         let mut children = Vec::with_capacity(MAX_MAPLE_NODE_SLOTS);
-        let root = self.value(mm, "mm_struct", "mm_mt.ma_root")?;
-        if root == 0 {
-            return Ok(Vec::new());
-        }
-        let mut stack = vec![(root, root & 2 != 0, 0u64, u64::MAX)];
-        let mut seen_nodes = BTreeSet::new();
-        let mut seen_vmas = BTreeSet::new();
-        let mut vmas = Vec::new();
-        while let Some((entry, is_node, mut lo, hi)) = stack.pop() {
-            if entry == 0 {
-                continue;
+        let mut stack = Vec::with_capacity(MAX_MAPLE_NODE_SLOTS * 4);
+        let mut ancestors: Vec<MapleAncestor> = Vec::with_capacity(MAX_MAPLE_DEPTH);
+        let mut seen_nodes = std::collections::HashSet::with_capacity(64);
+        let mut seen_vmas = std::collections::HashSet::with_capacity(256);
+        let mut vmas = Vec::with_capacity(256);
+        let mut before = [0u8; MAX_MAPLE_NODE_BYTES];
+        let mut after = [0u8; MAX_MAPLE_NODE_BYTES];
+        let mut layout_cache: Option<MapleLayout> = None;
+        let mut last_mutation: &'static str = "Maple tree changed during discovery";
+
+        'retry: for attempt in 0..MAX_MAPLE_RETRIES {
+            children.clear();
+            stack.clear();
+            ancestors.clear();
+            seen_nodes.clear();
+            seen_vmas.clear();
+            vmas.clear();
+
+            let root = self.value(mm, "mm_struct", "mm_mt.ma_root")?;
+            if root == 0 || root == XA_ZERO_ENTRY || (root & 1) != 0 {
+                return Ok(Vec::new());
             }
-            if !is_node {
-                if entry >= 4096 && entry & 3 == 0 && seen_vmas.insert(entry) {
-                    if vmas.len() >= MAX_VMAS_PER_MM {
-                        return Err("mm VMA traversal limit".into());
-                    }
-                    vmas.push(entry);
+            if root == XA_RETRY_ENTRY {
+                last_mutation = "Maple tree changed during discovery";
+                continue 'retry;
+            }
+            if (root & 3) == 2 && root <= 4096 {
+                return Err("unsupported Maple node".into());
+            }
+            if (root & 3) == 0 {
+                if root >= 4096 {
+                    vmas.push(root);
                 }
-                continue;
+                return Ok(vmas);
             }
-            if seen_nodes.len() >= MAX_MAPLE_WALK_NODES || !seen_nodes.insert(entry) {
-                return Err("Maple VMA traversal limit or cycle".into());
-            }
-            let address = entry & !255;
-            let kind = (entry >> 3) & 15;
-            let (slots, pivots, count) = self.maple_node_meta(address, kind, hi, None)?;
-            for i in 0..count {
-                let upper = if kind == 0 {
-                    hi
-                } else if i + 1 < count {
-                    self.live.uint(address + pivots + i as u64 * 8, 8)?
+            let layout = match layout_cache {
+                Some(l) => l,
+                None => {
+                    let l = self.maple_layout()?;
+                    layout_cache = Some(l);
+                    l
+                }
+            };
+            let mt_addr = mm
+                .checked_add(layout.mt_offset)
+                .ok_or("Maple offset overflow")?;
+            stack.push((root, true, 0u64, u64::MAX, 0usize));
+
+            while let Some((entry, is_node, mut lo, hi, depth)) = stack.pop() {
+                if entry == 0 || entry == XA_ZERO_ENTRY || (entry & 1) != 0 {
+                    continue;
+                }
+                if entry == XA_RETRY_ENTRY {
+                    last_mutation = "Maple tree changed during discovery";
+                    if attempt + 1 < MAX_MAPLE_RETRIES {
+                        continue 'retry;
+                    }
+                    return Err(last_mutation.into());
+                }
+                if !is_node {
+                    if entry >= 4096 && (entry & 3) == 0 && seen_vmas.insert(entry) {
+                        if vmas.len() >= MAX_VMAS_PER_MM {
+                            return Err("mm VMA traversal limit".into());
+                        }
+                        vmas.push(entry);
+                    }
+                    continue;
+                }
+                if (depth == 0 && (entry & 3) != 2)
+                    || (depth > 0 && (entry & 1) != 0)
+                    || entry <= 4096
+                {
+                    ancestors.truncate(depth);
+                    if self.confirm_maple_mutation(mm, layout, root, &ancestors, None)? {
+                        last_mutation = "Maple tree changed during discovery";
+                        continue 'retry;
+                    }
+                    return Err("unsupported Maple node".into());
+                }
+                let address = entry & !255;
+                let kind = (entry >> 3) & 15;
+                if seen_nodes.len() >= MAX_MAPLE_WALK_NODES || !seen_nodes.insert(address) {
+                    ancestors.truncate(depth);
+                    if self.confirm_maple_mutation(mm, layout, root, &ancestors, None)? {
+                        last_mutation = "Maple tree changed during discovery";
+                        continue 'retry;
+                    }
+                    return Err("Maple VMA traversal limit or cycle".into());
+                }
+                ancestors.truncate(depth);
+                let expected_parent = if depth == 0 {
+                    ExpectedParent::Root { mt_addr }
                 } else {
-                    hi
-                };
-                if upper < lo || upper > hi {
-                    return Err("Maple pivot bounds".into());
-                }
-                let child = self.live.uint(address + slots + i as u64 * 8, 8)?;
-                if child != 0 {
-                    children.push((child, kind >= 2, lo, upper));
-                }
-                if kind != 0 {
-                    if upper == hi {
-                        break;
+                    ExpectedParent::Child {
+                        parent_addr: ancestors[depth - 1].address,
                     }
-                    lo = upper.checked_add(1).ok_or("Maple index overflow")?;
+                };
+                match self.read_maple_node(
+                    layout,
+                    address,
+                    kind,
+                    lo,
+                    hi,
+                    expected_parent,
+                    &mut before,
+                    &mut after,
+                )? {
+                    MapleStep::Mutated(msg) => {
+                        last_mutation = msg;
+                        continue 'retry;
+                    }
+                    MapleStep::Suspect(reason) => {
+                        let current = if kind <= 3 {
+                            let kf = self.maple_kind_fields(kind, layout.node_size)?;
+                            Some((address, kf, &before[..layout.node_size]))
+                        } else {
+                            None
+                        };
+                        if self.confirm_maple_mutation(mm, layout, root, &ancestors, current)? {
+                            last_mutation = "Maple tree changed during discovery";
+                            continue 'retry;
+                        }
+                        return Err(reason.into());
+                    }
+                    MapleStep::Consistent { count, kf } => {
+                        if depth >= MAX_MAPLE_DEPTH {
+                            if self.confirm_maple_mutation(mm, layout, root, &ancestors, None)? {
+                                last_mutation = "Maple tree changed during discovery";
+                                continue 'retry;
+                            }
+                            return Err("Maple VMA traversal limit or cycle".into());
+                        }
+                        let b = &before[..layout.node_size];
+                        for i in 0..count {
+                            let upper = if kind == 0 {
+                                lo.saturating_add(i as u64).min(hi)
+                            } else if i + 1 < count {
+                                buf_uint(b, kf.pivots_off + i * 8, 8)?
+                            } else {
+                                hi
+                            };
+                            let child = buf_uint(b, kf.slots_off + i * 8, 8)?;
+                            if child != 0 {
+                                children.push((
+                                    child,
+                                    kind >= 2,
+                                    if kind == 0 { upper } else { lo },
+                                    upper,
+                                    depth + 1,
+                                ));
+                            }
+                            if kind == 0 {
+                                if upper == hi {
+                                    break;
+                                }
+                            } else if i + 1 < count {
+                                lo = upper + 1;
+                            }
+                        }
+                        ancestors.push(MapleAncestor {
+                            address,
+                            kind,
+                            bytes: before,
+                        });
+                        for item in children.drain(..).rev() {
+                            stack.push(item);
+                        }
+                    }
                 }
             }
-            for item in children.drain(..).rev() {
-                stack.push(item);
-            }
+            return Ok(vmas);
         }
-        Ok(vmas)
+        Err(last_mutation.into())
     }
     fn vma_at_maple(&self, mm: u64, va: u64, checks: &mut Vec<Check>) -> Result<u64> {
-        let mut entry = self.checked_field(mm, "mm_struct", "mm_mt.ma_root", checks)?;
-        let mut node = entry & 2 != 0;
-        let (mut lo, mut hi) = (0u64, u64::MAX);
-        let mut seen = BTreeSet::new();
-        for _ in 0..16 {
-            if entry == 0 || !seen.insert(entry) {
+        let mut attempt_checks = Vec::with_capacity(64);
+        let mut ancestors: Vec<MapleAncestor> = Vec::with_capacity(MAX_MAPLE_DEPTH);
+        let mut seen = std::collections::HashSet::with_capacity(16);
+        let mut before = [0u8; MAX_MAPLE_NODE_BYTES];
+        let mut after = [0u8; MAX_MAPLE_NODE_BYTES];
+        let mut layout_cache: Option<MapleLayout> = None;
+        let mut last_mutation: &'static str = "Maple tree changed during discovery";
+
+        'retry: for _ in 0..MAX_MAPLE_RETRIES {
+            attempt_checks.clear();
+            ancestors.clear();
+            seen.clear();
+
+            let mut entry =
+                self.checked_field(mm, "mm_struct", "mm_mt.ma_root", &mut attempt_checks)?;
+            let root_entry = entry;
+            if entry == 0 || entry == XA_ZERO_ENTRY || (entry & 1) != 0 {
                 return Err("COW VMA absent or Maple cycle".into());
             }
-            if !node {
+            if entry == XA_RETRY_ENTRY {
+                last_mutation = "Maple tree changed during discovery";
+                continue 'retry;
+            }
+            if (entry & 3) == 2 && entry <= 4096 {
+                return Err("unsupported Maple node".into());
+            }
+            if (entry & 3) == 0 {
+                if entry < 4096 {
+                    return Err("COW VMA absent or Maple cycle".into());
+                }
+                checks.extend(attempt_checks);
                 return Ok(entry);
             }
-            let address = entry & !255;
-            let kind = (entry >> 3) & 15;
-            let (slots, pivots, count) = self.maple_node_meta(address, kind, hi, Some(checks))?;
-            let mut found = None;
-            for i in 0..count {
-                let upper = if kind == 0 {
-                    lo
-                } else if i + 1 < count {
-                    self.checked_uint(address + pivots + i as u64 * 8, 8, checks)?
+
+            let layout = match layout_cache {
+                Some(l) => l,
+                None => {
+                    let l = self.maple_layout()?;
+                    layout_cache = Some(l);
+                    l
+                }
+            };
+            let mt_addr = mm
+                .checked_add(layout.mt_offset)
+                .ok_or("Maple offset overflow")?;
+            let mut node = true;
+            let (mut lo, mut hi) = (0u64, u64::MAX);
+
+            for depth in 0..MAX_MAPLE_DEPTH {
+                if entry == 0 || entry == XA_ZERO_ENTRY || (entry & 1) != 0 {
+                    return Err("COW VMA absent or Maple cycle".into());
+                }
+                if entry == XA_RETRY_ENTRY {
+                    last_mutation = "Maple tree changed during discovery";
+                    continue 'retry;
+                }
+                if !node {
+                    if entry < 4096 || (entry & 3) != 0 {
+                        return Err("COW VMA absent or Maple cycle".into());
+                    }
+                    checks.extend(attempt_checks);
+                    return Ok(entry);
+                }
+                if (depth == 0 && (entry & 3) != 2)
+                    || (depth > 0 && (entry & 1) != 0)
+                    || entry <= 4096
+                {
+                    if self.confirm_maple_mutation(mm, layout, root_entry, &ancestors, None)? {
+                        last_mutation = "Maple tree changed during discovery";
+                        continue 'retry;
+                    }
+                    return Err("unsupported Maple node".into());
+                }
+                let address = entry & !255;
+                if !seen.insert(address) {
+                    if self.confirm_maple_mutation(mm, layout, root_entry, &ancestors, None)? {
+                        last_mutation = "Maple tree changed during discovery";
+                        continue 'retry;
+                    }
+                    return Err("COW VMA absent or Maple cycle".into());
+                }
+                let kind = (entry >> 3) & 15;
+                let expected_parent = if depth == 0 {
+                    ExpectedParent::Root { mt_addr }
                 } else {
-                    hi
+                    ExpectedParent::Child {
+                        parent_addr: ancestors[depth - 1].address,
+                    }
                 };
-                if upper < lo || upper > hi {
-                    return Err("Maple pivot bounds".into());
+                match self.read_maple_node(
+                    layout,
+                    address,
+                    kind,
+                    lo,
+                    hi,
+                    expected_parent,
+                    &mut before,
+                    &mut after,
+                )? {
+                    MapleStep::Mutated(msg) => {
+                        last_mutation = msg;
+                        continue 'retry;
+                    }
+                    MapleStep::Suspect(reason) => {
+                        let current = if kind <= 3 {
+                            let kf = self.maple_kind_fields(kind, layout.node_size)?;
+                            Some((address, kf, &before[..layout.node_size]))
+                        } else {
+                            None
+                        };
+                        if self.confirm_maple_mutation(
+                            mm,
+                            layout,
+                            root_entry,
+                            &ancestors,
+                            current,
+                        )? {
+                            last_mutation = "Maple tree changed during discovery";
+                            continue 'retry;
+                        }
+                        return Err(reason.into());
+                    }
+                    MapleStep::Consistent { count, kf } => {
+                        let b = &before[..layout.node_size];
+                        attempt_checks.push(buf_check(
+                            address,
+                            layout.parent.offset as usize,
+                            layout.parent.size,
+                            b,
+                        )?);
+                        match kind {
+                            1 | 2 => {
+                                let last_off = kf.pivots_off + (kf.max - 2) * 8;
+                                attempt_checks.push(buf_check(address, last_off, 8, b)?);
+                                if buf_uint(b, last_off, 8)? == 0 {
+                                    let me = kf.meta_end.unwrap();
+                                    attempt_checks.push(buf_check(
+                                        address,
+                                        me.offset as usize,
+                                        me.size,
+                                        b,
+                                    )?);
+                                }
+                            }
+                            3 => {
+                                let me = kf.meta_end.unwrap();
+                                attempt_checks.push(buf_check(
+                                    address,
+                                    me.offset as usize,
+                                    me.size,
+                                    b,
+                                )?);
+                            }
+                            _ => {}
+                        }
+                        let mut found = None;
+                        for i in 0..count {
+                            let upper = if kind == 0 {
+                                lo
+                            } else if i + 1 < count {
+                                let piv_off = kf.pivots_off + i * 8;
+                                attempt_checks.push(buf_check(address, piv_off, 8, b)?);
+                                buf_uint(b, piv_off, 8)?
+                            } else {
+                                hi
+                            };
+                            if lo <= va && va <= upper {
+                                if kind != 0 && i + 1 == count && count < kf.max {
+                                    let piv_off = kf.pivots_off + i * 8;
+                                    attempt_checks.push(buf_check(address, piv_off, 8, b)?);
+                                }
+                                let slot_off = kf.slots_off + i * 8;
+                                attempt_checks.push(buf_check(address, slot_off, 8, b)?);
+                                found = Some(buf_uint(b, slot_off, 8)?);
+                                hi = upper;
+                                break;
+                            }
+                            lo = upper.checked_add(1).ok_or("Maple index overflow")?;
+                        }
+                        ancestors.push(MapleAncestor {
+                            address,
+                            kind,
+                            bytes: before,
+                        });
+                        entry = found.ok_or("COW VMA outside Maple slots")?;
+                        node = kind >= 2;
+                    }
                 }
-                if lo <= va && va <= upper {
-                    found = Some(self.checked_uint(address + slots + i as u64 * 8, 8, checks)?);
-                    hi = upper;
-                    break;
-                }
-                lo = upper.checked_add(1).ok_or("Maple index overflow")?;
             }
-            entry = found.ok_or("COW VMA outside Maple slots")?;
-            node = kind >= 2;
+            if self.confirm_maple_mutation(mm, layout, root_entry, &ancestors, None)? {
+                last_mutation = "Maple tree changed during discovery";
+                continue 'retry;
+            }
+            return Err("Maple lookup depth".into());
         }
-        Err("Maple lookup depth".into())
+        Err(last_mutation.into())
     }
     fn validate_folio(
         &self,
