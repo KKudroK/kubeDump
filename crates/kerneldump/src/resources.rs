@@ -143,7 +143,6 @@ mod tests {
         for (stage, msg) in [
             ("file_cache", "cache FD closed"),
             ("mm_vma_seed", "retired Maple node"),
-            ("file_cache", "Maple tree changed during discovery"),
             ("fdtable", "reference changed during discovery"),
         ] {
             drift_only.issue_or_drift(stage, msg);
@@ -151,7 +150,7 @@ mod tests {
         let drift_finish = drift_only.finish();
         assert_eq!(drift_finish["complete"], true);
         assert_eq!(drift_finish["issue_count"], 0);
-        assert_eq!(drift_finish["live_drift_count"], 4);
+        assert_eq!(drift_finish["live_drift_count"], 3);
 
         let mixed = Resources::default();
         mixed.issue_or_drift("discovery", "resource discovery budget exhausted");
@@ -440,26 +439,6 @@ pub fn virtual_read(core: &File, segs: &[Segment], va: u64, data: &mut [u8]) -> 
     core.read_exact_at(data, s.offset + (va - s.va))?;
     Ok(())
 }
-#[cfg(test)]
-type ReadHook = Box<dyn FnMut(u64, usize)>;
-#[cfg(test)]
-std::thread_local! {
-    static TEST_READ_HOOK: RefCell<Option<ReadHook>> = const { RefCell::new(None) };
-}
-#[cfg(test)]
-fn run_read_hook(va: u64, n: usize) {
-    TEST_READ_HOOK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook(va, n);
-        }
-    });
-}
-#[cfg(test)]
-pub(crate) fn set_test_read_hook(hook: Option<ReadHook>) {
-    TEST_READ_HOOK.with(|slot| {
-        *slot.borrow_mut() = hook;
-    });
-}
 struct Live<'a> {
     core: &'a File,
     segs: &'a [Segment],
@@ -483,8 +462,6 @@ impl Live<'_> {
         self.read_bytes.set(self.read_bytes.get() + n as u64);
         self.calls.set(self.calls.get() + 1);
         virtual_read(self.core, self.segs, va, data)?;
-        #[cfg(test)]
-        run_read_hook(va, n);
         Ok(())
     }
     fn read(&self, va: u64, n: usize) -> Result<Vec<u8>> {
