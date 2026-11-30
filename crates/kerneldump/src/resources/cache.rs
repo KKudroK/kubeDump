@@ -11,6 +11,7 @@ const TMPFS_MAGIC: u64 = 0x01021994;
 const MAX_NS: u64 = 5_000_000_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MAPLE_WALK_NODES: usize = 4096;
+const MAX_MAPLE_NODE_SLOTS: usize = 64;
 const MAX_VMAS_PER_MM: usize = 65_536;
 const MAX_REVERSE_VMAS: usize = 256;
 
@@ -870,7 +871,7 @@ impl Scan<'_, '_> {
                 let s = self.field("maple_node", "mr64.slot")?;
                 let p = self.off("maple_node", "mr64.pivot")?;
                 let max = s.size / 8;
-                if !(2..=64).contains(&max) {
+                if !(2..=MAX_MAPLE_NODE_SLOTS).contains(&max) {
                     return Err("Maple slots".into());
                 }
                 let last = self.maple_uint_opt(
@@ -908,12 +909,14 @@ impl Scan<'_, '_> {
             }
             _ => return Err("unsupported Maple node".into()),
         };
-        if count == 0 || count > 64 {
+        if count == 0 || count > MAX_MAPLE_NODE_SLOTS {
             return Err("Maple count".into());
         }
         Ok((slots, pivots, count))
     }
     fn collect_mm_vmas_maple(&self, mm: u64) -> Result<Vec<u64>> {
+        // A heap allocation can change our own Maple Tree during the walk.
+        let mut children = Vec::with_capacity(MAX_MAPLE_NODE_SLOTS);
         let root = self.value(mm, "mm_struct", "mm_mt.ma_root")?;
         if root == 0 {
             return Ok(Vec::new());
@@ -941,7 +944,6 @@ impl Scan<'_, '_> {
             let address = entry & !255;
             let kind = (entry >> 3) & 15;
             let (slots, pivots, count) = self.maple_node_meta(address, kind, hi, None)?;
-            let mut children = Vec::with_capacity(count);
             for i in 0..count {
                 let upper = if kind == 0 {
                     hi
@@ -964,7 +966,7 @@ impl Scan<'_, '_> {
                     lo = upper.checked_add(1).ok_or("Maple index overflow")?;
                 }
             }
-            for item in children.into_iter().rev() {
+            for item in children.drain(..).rev() {
                 stack.push(item);
             }
         }
