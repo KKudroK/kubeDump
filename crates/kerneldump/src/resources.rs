@@ -143,6 +143,7 @@ mod tests {
         for (stage, msg) in [
             ("file_cache", "cache FD closed"),
             ("mm_vma_seed", "retired Maple node"),
+            ("file_cache", "Maple tree changed during discovery"),
             ("fdtable", "reference changed during discovery"),
         ] {
             drift_only.issue_or_drift(stage, msg);
@@ -150,7 +151,7 @@ mod tests {
         let drift_finish = drift_only.finish();
         assert_eq!(drift_finish["complete"], true);
         assert_eq!(drift_finish["issue_count"], 0);
-        assert_eq!(drift_finish["live_drift_count"], 3);
+        assert_eq!(drift_finish["live_drift_count"], 4);
 
         let mixed = Resources::default();
         mixed.issue_or_drift("discovery", "resource discovery budget exhausted");
@@ -439,6 +440,26 @@ pub fn virtual_read(core: &File, segs: &[Segment], va: u64, data: &mut [u8]) -> 
     core.read_exact_at(data, s.offset + (va - s.va))?;
     Ok(())
 }
+#[cfg(test)]
+type ReadHook = Box<dyn FnMut(u64, usize)>;
+#[cfg(test)]
+std::thread_local! {
+    static TEST_READ_HOOK: RefCell<Option<ReadHook>> = const { RefCell::new(None) };
+}
+#[cfg(test)]
+fn run_read_hook(va: u64, n: usize) {
+    TEST_READ_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(va, n);
+        }
+    });
+}
+#[cfg(test)]
+pub(crate) fn set_test_read_hook(hook: Option<ReadHook>) {
+    TEST_READ_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
 struct Live<'a> {
     core: &'a File,
     segs: &'a [Segment],
@@ -451,7 +472,8 @@ struct Live<'a> {
     levels: u8,
 }
 impl Live<'_> {
-    fn read(&self, va: u64, n: usize) -> Result<Vec<u8>> {
+    fn read_into(&self, va: u64, data: &mut [u8]) -> Result<()> {
+        let n = data.len();
         if now() >= self.deadline
             || self.read_bytes.get() + n as u64 > self.read_limit
             || n > 1024 * 1024
@@ -460,20 +482,25 @@ impl Live<'_> {
         }
         self.read_bytes.set(self.read_bytes.get() + n as u64);
         self.calls.set(self.calls.get() + 1);
+        virtual_read(self.core, self.segs, va, data)?;
+        #[cfg(test)]
+        run_read_hook(va, n);
+        Ok(())
+    }
+    fn read(&self, va: u64, n: usize) -> Result<Vec<u8>> {
         let mut b = vec![0; n];
-        virtual_read(self.core, self.segs, va, &mut b)?;
+        self.read_into(va, &mut b)?;
         Ok(b)
     }
     fn uint(&self, va: u64, n: usize) -> Result<u64> {
         if n == 0 || n > 8 {
             return Err("invalid scalar size".into());
         }
-        let b = self.read(va, n)?;
         let mut v = [0; 8];
-        v[..n].copy_from_slice(&b);
+        self.read_into(va, &mut v[..n])?;
         Ok(u64::from_le_bytes(v))
     }
-    fn physical_read(&self, pa: u64, n: usize) -> Result<Vec<u8>> {
+    fn physical_uint(&self, pa: u64) -> Result<u64> {
         let s = self
             .segs
             .iter()
@@ -481,11 +508,11 @@ impl Live<'_> {
                 s.pa != u64::MAX
                     && s.pa <= pa
                     && pa
-                        .checked_add(n as u64)
+                        .checked_add(8)
                         .is_some_and(|e| e <= s.pa.saturating_add(s.bytes))
             })
             .ok_or("unmapped physical metadata")?;
-        self.read(s.va + (pa - s.pa), n)
+        self.uint(s.va + (pa - s.pa), 8)
     }
     fn physical(&self, va: u64) -> Result<u64> {
         if let Some(s) = self
@@ -505,7 +532,7 @@ impl Live<'_> {
         for level in (1..=self.levels).rev() {
             let shift = 12 + (level - 1) * 9;
             let off = ((va >> shift) & 511) * 8;
-            let e = u64::from_le_bytes(self.physical_read(table + off, 8)?.as_slice().try_into()?);
+            let e = self.physical_uint(table + off)?;
             if e & 1 == 0 {
                 return Err("nonpresent kernel translation".into());
             }
@@ -584,6 +611,7 @@ impl Resources {
                 | "cache FD closed"
                 | "cache mapping inode mismatch"
                 | "retired Maple node"
+                | "Maple tree changed during discovery"
                 | "memfd task lost mm"
                 | "memfd VMA mm mismatch"
                 | "memfd shared VMA changed"
@@ -909,11 +937,15 @@ impl Scan<'_, '_> {
     }
     fn value(&self, a: u64, t: &'static str, n: &'static str) -> Result<u64> {
         let f = self.field(t, n)?;
-        f.value(
-            &self
-                .live
-                .read(a.checked_add(f.offset).ok_or("field overflow")?, f.size)?,
-        )
+        if f.size == 0 || f.size > 8 {
+            return Err("non-scalar BTF field".into());
+        }
+        let mut buf = [0u8; 8];
+        self.live.read_into(
+            a.checked_add(f.offset).ok_or("field overflow")?,
+            &mut buf[..f.size],
+        )?;
+        f.value(&buf[..f.size])
     }
     fn off(&self, t: &'static str, n: &'static str) -> Result<u64> {
         Ok(self.field(t, n)?.offset)
