@@ -15,13 +15,12 @@ use std::{
 };
 
 const HELP: &str = "Usage: kubedump --pod <POD_UID|none> [--pod <POD_UID> ...] --output <NEW_DIR>
-                [--kernel none] [--extended]
+                [--kernel none]
 
 Options:
   --pod <POD_UID|none>  Full UID of a local Pod (repeatable), or none to skip Pods
   --kernel none        Skip kernel collection (enabled by default)
   --output <NEW_DIR>   New collection output directory
-  --extended           Include resident linked tmpfs pages in kernel collection
   -h, --help           Show this help
   -V, --version        Show the kubedump version";
 
@@ -61,7 +60,6 @@ struct CollectionRequest {
     pods: Vec<String>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     kernel: bool,
-    extended: bool,
     output: PathBuf,
 }
 
@@ -72,7 +70,6 @@ fn parse_request(mode: Mode, args: &[&str]) -> Result<CollectionRequest, String>
     let mut skip_pods = false;
     let mut kernel = mode != Mode::Pod;
     let mut output = None;
-    let mut extended = false;
     while let Some(argument) = rest.next() {
         let (flag, inline) = match argument.split_once('=') {
             Some((flag, value)) => (flag, Some(value)),
@@ -113,12 +110,6 @@ fn parse_request(mode: Mode, args: &[&str]) -> Result<CollectionRequest, String>
                 }
                 output = Some(PathBuf::from(take_value(flag, inline, &mut rest)?));
             }
-            "--extended" if mode != Mode::Pod && inline.is_none() => {
-                if extended {
-                    return Err("duplicate option: --extended".into());
-                }
-                extended = true;
-            }
             _ => return Err(format!("unknown option: {argument}")),
         }
     }
@@ -128,16 +119,12 @@ fn parse_request(mode: Mode, args: &[&str]) -> Result<CollectionRequest, String>
     if mode != Mode::Kernel && pods.is_empty() && !skip_pods {
         return Err("--pod is required".into());
     }
-    if extended && !kernel {
-        return Err("--extended requires kernel collection".into());
-    }
     if pods.is_empty() && !kernel {
         return Err("at least one collector must be selected".into());
     }
     Ok(CollectionRequest {
         pods,
         kernel,
-        extended,
         output: output.ok_or("--output is required")?,
     })
 }
@@ -179,7 +166,7 @@ fn run(args: &[&str]) -> Result<i32, String> {
                 Ok(1)
             }
         },
-        Mode::Kernel => match kerneldump::run(&request.output, request.extended) {
+        Mode::Kernel => match kerneldump::run(&request.output, true) {
             Ok(code) => Ok(code),
             Err(error) => {
                 eprintln!("kerneldump: {error}");

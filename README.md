@@ -7,7 +7,7 @@ English | [한국어](README.ko.md)
 ## Features
 
 - **Pod memory** Finds processes by Pod UID and writes an ELF core for each captured process. The Pod manifest records process identities, captured ranges, and gaps.
-- **Kernel memory** Selects pages across the node using a kernel-focused policy. It writes a sparse LiME image and a range ledger. `--extended` adds resident pages from discovered linked tmpfs files.
+- **Kernel memory** Selects pages across the node using a kernel-focused policy. It writes a sparse LiME image and a range ledger. It also captures resident pages from discovered linked tmpfs files.
 - **Separate collection results** Runs each Pod collector in its own child process, with up to four Pod children active per invocation. When both kinds are requested, the kernel collector runs once after all Pod children exit. Other requested collections continue after an individual Pod fails. Each result is recorded in `run.json`.
 
 ## Requirements
@@ -49,7 +49,7 @@ sudo ./kubedump --pod "$POD_A" --pod "$POD_B" --kernel none --output /var/tmp/ku
 sudo ./kubedump --pod "$POD_A" --pod "$POD_B" --output /var/tmp/kubedump-combined
 ```
 
-Omitting `--kernel` includes kernel collection. Add `--extended` to any command that collects the kernel to use the extended policy. Run `./kubedump --help` for the available options.
+Omitting `--kernel` includes kernel collection. Kernel collection uses the extended policy. Remove `--extended` from existing scripts that pass it. Run `./kubedump --help` for the available options.
 
 ### Inspect the results
 
