@@ -274,12 +274,7 @@ fn spool_file(
     Ok(file)
 }
 
-pub fn collect(
-    pods: &[String],
-    output: &Path,
-    kernel: bool,
-    extended: bool,
-) -> Result<Collection, String> {
+pub fn collect(pods: &[String], output: &Path, kernel: bool) -> Result<Collection, String> {
     install_signals().map_err(|error| format!("install cancellation handlers: {error}"))?;
     let root = OutputDir::create(output)
         .map_err(|error| format!("create output directory {}: {error}", output.display()))?;
@@ -362,9 +357,6 @@ pub fn collect(
                         command
                             .args(["__kernel", "--output"])
                             .arg(output.join("kernel"));
-                        if extended {
-                            command.arg("--extended");
-                        }
                     }
                 }
                 Ok(command)

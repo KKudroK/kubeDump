@@ -271,7 +271,7 @@ fn make_report(
         json!({
             "schema": 1,
             "pod_uid": request.pods[0],
-            "extended": request.extended,
+            "extended": request.kernel,
             "pod": rows.pop().unwrap(),
             "kernel": kernel,
         })
@@ -285,7 +285,7 @@ fn make_report(
         json!({
             "schema": 2,
             "pods": rows,
-            "extended": request.extended,
+            "extended": request.kernel,
             "kernel": kernel,
         })
     };
@@ -334,12 +334,7 @@ fn replay_pod_output(
 }
 
 pub fn run(request: &CollectionRequest) -> Result<i32, String> {
-    let collection = supervisor::collect(
-        &request.pods,
-        &request.output,
-        request.kernel,
-        request.extended,
-    )?;
+    let collection = supervisor::collect(&request.pods, &request.output, request.kernel)?;
     let (mut report, status) = make_report(request, &collection);
     let root = &collection.root;
     let saved = save(root, &mut report, status, || {

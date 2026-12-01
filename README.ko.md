@@ -7,7 +7,7 @@
 ## 기능
 
 - **Pod 메모리 수집** Pod UID로 프로세스를 찾아 프로세스별 ELF 코어를 저장합니다. Pod manifest에는 프로세스 식별 정보, 확보한 메모리 범위, 누락 범위가 기록됩니다.
-- **커널 메모리 수집** 커널 중심 정책에 따라 노드 전체에서 수집할 페이지를 선별합니다. 희소 LiME 이미지와 물리 메모리 범위 기록을 저장합니다. `--extended`를 지정하면 발견된 링크된 tmpfs 파일의 상주 페이지를 추가로 수집합니다.
+- **커널 메모리 수집** 커널 중심 정책에 따라 노드 전체에서 수집할 페이지를 선별합니다. 희소 LiME 이미지와 물리 메모리 범위 기록을 저장합니다. 발견된 링크된 tmpfs 파일의 상주 페이지도 수집합니다.
 - **단계별 결과 보존** Pod마다 별도 자식 프로세스에서 수집하며, 한 실행에서 최대 4개 Pod 자식이 동시에 동작합니다. 두 가지를 함께 요청하면 모든 Pod 자식이 종료된 뒤 커널 수집을 한 번 시작합니다. 일부 Pod 수집이 실패해도 다른 대상을 계속 수집하고 각 결과를 `run.json`에 남깁니다.
 
 ## 요구사항
@@ -49,7 +49,7 @@ sudo ./kubedump --pod "$POD_A" --pod "$POD_B" --kernel none --output /var/tmp/ku
 sudo ./kubedump --pod "$POD_A" --pod "$POD_B" --output /var/tmp/kubedump-combined
 ```
 
-`--kernel`을 생략하면 커널 수집을 포함합니다. 커널을 수집하는 명령에는 `--extended`를 추가할 수 있습니다. 사용할 수 있는 옵션은 `./kubedump --help`에서 확인하세요.
+`--kernel`을 생략하면 커널 수집을 포함합니다. 커널은 확장 정책으로 수집합니다. 이전 스크립트에서 `--extended`를 전달했다면 해당 인자를 제거하세요. 사용할 수 있는 옵션은 `./kubedump --help`에서 확인하세요.
 
 ### 결과 확인
 
@@ -65,6 +65,8 @@ sudo ./kubedump --pod "$POD_A" --pod "$POD_B" --output /var/tmp/kubedump-combine
 | `run.json` | 전체 상태, 단계별 종료 코드 또는 신호, 생성된 manifest 경로 |
 
 단일 Pod와 커널을 함께 요청하면 기존 스키마 1의 `pod_uid`, `pod`, `kernel` 필드를 사용합니다. 다른 조합은 스키마 2의 `pods` 배열과 `kernel` 필드를 사용합니다. 스키마 2의 `pods`는 입력 순서이며, 커널만 요청하면 빈 배열입니다. Pod만 요청하면 `kernel`은 `null`입니다. 요청했지만 시작 전 취소된 단계는 `executed: false`와 `status: "not_run"`으로 기록합니다.
+
+두 스키마의 `extended`는 커널 수집 요청 시 `true`, Pod 전용 요청 시 `false`입니다.
 
 부분 수집 파일은 `.partial` 확장자로 남을 수 있습니다. 수집 시점은 대상 프로세스마다 달라질 수 있으며 Pod와 커널 수집도 서로 다른 시점에 이루어집니다.
 
