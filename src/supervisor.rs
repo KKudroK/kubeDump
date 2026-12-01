@@ -1,11 +1,11 @@
 use kerneldump::OutputDir;
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::{Child, Command, ExitStatus},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     thread,
     time::Duration,
 };
@@ -13,9 +13,15 @@ use std::{
 const MAX_POD_CHILDREN: usize = 4;
 const FINALIZING: i32 = -1;
 static CANCELLED_BY: AtomicI32 = AtomicI32::new(0);
+static DISPLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DISPLAY_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+pub(crate) const POD_OUTPUT_DIR: &str = ".pod-output";
 
 extern "C" fn cancel(signal: i32) {
     let _ = CANCELLED_BY.compare_exchange(0, signal, Ordering::SeqCst, Ordering::Relaxed);
+    if DISPLAY_ACTIVE.load(Ordering::Relaxed) {
+        DISPLAY_INTERRUPTED.store(true, Ordering::Relaxed);
+    }
 }
 
 fn install_signals() -> io::Result<()> {
@@ -30,6 +36,14 @@ fn install_signals() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn begin_display() {
+    DISPLAY_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn display_interrupted() -> bool {
+    DISPLAY_INTERRUPTED.load(Ordering::Relaxed)
 }
 
 pub fn cancellation() -> Option<i32> {
@@ -146,7 +160,9 @@ fn run_children(
                 if unsafe { libc::kill(worker.child.id() as i32, signal) } != 0 {
                     let error = io::Error::last_os_error();
                     if error.raw_os_error() != Some(libc::ESRCH) {
-                        let _ = writeln!(io::stderr(), "kubedump: forward cancellation: {error}");
+                        crate::console::diagnostic(format_args!(
+                            "kubedump: forward cancellation: {error}\n"
+                        ));
                     }
                 }
             }
@@ -197,10 +213,17 @@ fn start_if_active<T>(
     if cancelled() { None } else { Some(start()) }
 }
 
+fn run_one(mut start: impl FnMut() -> Option<Result<Child, WorkerError>>) -> Outcome {
+    run_children(1, 1, |_| start(), cancellation)
+        .pop()
+        .flatten()
+}
+
 pub struct Collection {
     pub root: OutputDir,
     pub pods_dir: Option<OutputDir>,
     pub spool: Option<OutputDir>,
+    pub spool_entries: Vec<SpoolEntry>,
     pub pods: Vec<Outcome>,
     pub kernel: Option<Outcome>,
 }
@@ -215,12 +238,40 @@ impl Collection {
     }
 }
 
-fn spool_file(spool: &OutputDir, uid: &str, stream: &str) -> io::Result<File> {
-    OpenOptions::new()
+pub struct SpoolEntry {
+    pub index: usize,
+    pub stream: &'static str,
+    dev: u64,
+    ino: u64,
+}
+
+impl SpoolEntry {
+    pub fn owns(&self, file: &File) -> bool {
+        file.metadata()
+            .is_ok_and(|metadata| metadata.dev() == self.dev && metadata.ino() == self.ino)
+    }
+}
+
+fn spool_file(
+    spool: &OutputDir,
+    entries: &mut Vec<SpoolEntry>,
+    index: usize,
+    uid: &str,
+    stream: &'static str,
+) -> io::Result<File> {
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(spool.path().join(format!("{uid}.{stream}")))
+        .open(spool.path().join(format!("{uid}.{stream}")))?;
+    let metadata = file.metadata()?;
+    entries.push(SpoolEntry {
+        index,
+        stream,
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    });
+    Ok(file)
 }
 
 pub fn collect(
@@ -237,6 +288,7 @@ pub fn collect(
         root,
         pods_dir: None,
         spool: None,
+        spool_entries: Vec::new(),
         pods: Vec::new(),
         kernel: None,
     };
@@ -245,7 +297,7 @@ pub fn collect(
             collection.pods_dir = Some(OutputDir::create(&output.join("pods"))?);
         }
         if pods.len() > 1 {
-            collection.spool = Some(OutputDir::create(&output.join(".pod-output"))?);
+            collection.spool = Some(OutputDir::create(&output.join(POD_OUTPUT_DIR))?);
         }
         Ok::<(), io::Error>(())
     })();
@@ -256,7 +308,7 @@ pub fn collect(
         return Ok(collection);
     }
     let total = pods.len() + usize::from(kernel);
-    let launch = |worker: Worker, index: usize| {
+    let mut launch = |worker: Worker, index: usize| {
         let label = match worker {
             Worker::Pod if pods.len() > 1 => format!("PodDump {}", pods[index]),
             Worker::Pod => "PodDump".into(),
@@ -265,7 +317,7 @@ pub fn collect(
         let build = start_if_active(
             || cancellation().is_some(),
             || {
-                let _ = writeln!(io::stderr(), "[{}/{}] {label}", index + 1, total);
+                crate::console::diagnostic(format_args!("[{}/{}] {label}\n", index + 1, total));
             },
             || {
                 collection.verify_location().map_err(WorkerError::Output)?;
@@ -285,12 +337,24 @@ pub fn collect(
                         if let Some(spool) = &collection.spool {
                             command
                                 .stdout(
-                                    spool_file(spool, uid, "stdout")
-                                        .map_err(WorkerError::Launch)?,
+                                    spool_file(
+                                        spool,
+                                        &mut collection.spool_entries,
+                                        index,
+                                        uid,
+                                        "stdout",
+                                    )
+                                    .map_err(WorkerError::Launch)?,
                                 )
                                 .stderr(
-                                    spool_file(spool, uid, "stderr")
-                                        .map_err(WorkerError::Launch)?,
+                                    spool_file(
+                                        spool,
+                                        &mut collection.spool_entries,
+                                        index,
+                                        uid,
+                                        "stderr",
+                                    )
+                                    .map_err(WorkerError::Launch)?,
                                 );
                         }
                     }
@@ -312,17 +376,12 @@ pub fn collect(
         Some(build.and_then(|mut command| command.spawn().map_err(WorkerError::Launch)))
     };
 
-    let run_one = |worker, index| {
-        run_children(1, 1, |_| launch(worker, index), cancellation)
-            .pop()
-            .flatten()
-    };
     if legacy {
         let outcomes = collect_in_order(
             || cancellation().is_some(),
             |worker| {
                 let index = usize::from(worker == Worker::Kernel);
-                run_one(worker, index)
+                run_one(|| launch(worker, index))
             },
         );
         collection.pods = vec![outcomes.pod];
@@ -338,7 +397,7 @@ pub fn collect(
             if outcomes.iter().any(prevents_launch) {
                 None
             } else {
-                run_one(Worker::Kernel, pods.len())
+                run_one(|| launch(Worker::Kernel, pods.len()))
             }
         });
         collection.pods = outcomes;

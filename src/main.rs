@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod console;
+#[cfg(target_os = "linux")]
 mod evidence;
 #[cfg(target_os = "linux")]
 mod report;
@@ -12,10 +14,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const HELP: &str = "Usage: kubedump --pod <POD_UID> --output <NEW_DIR> [--extended]
+const HELP: &str = "Usage: kubedump --pod <POD_UID|none> [--pod <POD_UID> ...] --output <NEW_DIR>
+                [--kernel none] [--extended]
 
 Options:
-  --pod <POD_UID>      Full UID of a Pod on the local node
+  --pod <POD_UID|none>  Full UID of a local Pod (repeatable), or none to skip Pods
+  --kernel none        Skip kernel collection (enabled by default)
   --output <NEW_DIR>   New collection output directory
   --extended           Include resident linked tmpfs pages in kernel collection
   -h, --help           Show this help
@@ -55,6 +59,7 @@ fn check_new_output(path: &Path) -> Result<(), String> {
 
 struct CollectionRequest {
     pods: Vec<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     kernel: bool,
     extended: bool,
     output: PathBuf,
@@ -154,36 +159,27 @@ fn run(args: &[&str]) -> Result<i32, String> {
         ["__kernel", rest @ ..] => (Mode::Kernel, rest),
         _ => (Mode::Public, args),
     };
-    let CollectionRequest {
-        pods,
-        kernel,
-        extended,
-        output,
-    } = parse_request(mode, args)?;
-    check_new_output(&output)?;
+    let request = parse_request(mode, args)?;
+    check_new_output(&request.output)?;
     match mode {
         Mode::Public => {
-            let ([uid], true) = (pods.as_slice(), kernel) else {
-                return Err("this build only runs single-Pod and kernel collection".into());
-            };
             #[cfg(target_os = "linux")]
             {
-                report::run(uid, &output, extended)
+                report::run(&request)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = uid;
                 Err("collection requires Linux".into())
             }
         }
-        Mode::Pod => match poddump::run(&pods[0], &output) {
+        Mode::Pod => match poddump::run(&request.pods[0], &request.output) {
             Ok(code) => Ok(code),
             Err(error) => {
                 eprintln!("PodDump: {error}");
                 Ok(1)
             }
         },
-        Mode::Kernel => match kerneldump::run(&output, extended) {
+        Mode::Kernel => match kerneldump::run(&request.output, request.extended) {
             Ok(code) => Ok(code),
             Err(error) => {
                 eprintln!("kerneldump: {error}");

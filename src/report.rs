@@ -1,4 +1,6 @@
 use crate::{
+    CollectionRequest,
+    console::{Console, diagnostic},
     evidence::{has_kernel_memory, has_pod_memory, open_file},
     supervisor::{self, Outcome, WorkerError},
 };
@@ -85,7 +87,7 @@ impl Stage<'_> {
             ),
         };
         if let Some(error) = &error {
-            eprintln!("kubedump: {}: {error}", self.kind);
+            diagnostic(format_args!("kubedump: {}: {error}\n", self.kind));
         }
         json!({
             "executed": executed,
@@ -110,7 +112,7 @@ fn manifest(dir: Option<&Path>) -> Option<Value> {
 }
 
 fn result(
-    stages: &[Stage; 2],
+    stages: &[Stage],
     has_memory: impl FnOnce() -> bool,
     cancellation: impl Fn() -> Option<i32>,
 ) -> RunStatus {
@@ -123,11 +125,13 @@ fn result(
     {
         RunStatus::Failed
     } else {
-        match (stages[0].complete(), stages[1].complete()) {
-            (true, true) => RunStatus::Complete,
-            (true, false) | (false, true) => RunStatus::Partial,
-            (false, false) if has_memory() => RunStatus::Partial,
-            (false, false) => RunStatus::Failed,
+        let complete = stages.iter().filter(|stage| stage.complete()).count();
+        if complete == stages.len() && complete > 0 {
+            RunStatus::Complete
+        } else if complete > 0 || has_memory() {
+            RunStatus::Partial
+        } else {
+            RunStatus::Failed
         }
     };
     cancellation().map_or(status, RunStatus::Cancelled)
@@ -183,60 +187,193 @@ fn save(
     saved
 }
 
-pub fn run(uid: &String, output: &Path, extended: bool) -> Result<i32, String> {
-    let collection = supervisor::collect(std::slice::from_ref(uid), output, true, extended)?;
-    let root = collection.root;
-    let kernel_outcome = collection.kernel.unwrap();
-    let directory = root.path();
-    let pod_dir = worker_dir(&directory, "pod");
-    let kernel_dir = worker_dir(&directory, "kernel");
-    let pod = manifest(pod_dir.as_deref());
-    let kernel = manifest(kernel_dir.as_deref());
-    let stages = [
-        Stage {
+fn manifest_status(dir: Option<&Path>) -> Option<Value> {
+    // Keep only the status and the presence of the manifest in the report.
+    manifest(dir).map(|value| json!({ "status": value.get("status").and_then(Value::as_str) }))
+}
+
+fn executed(outcome: &Outcome) -> bool {
+    matches!(outcome, Some(Ok(_) | Err(WorkerError::Wait(_))))
+}
+
+fn make_report(
+    request: &CollectionRequest,
+    collection: &supervisor::Collection,
+) -> (Value, RunStatus) {
+    let directory = collection.root.path();
+    let legacy = request.pods.len() == 1 && request.kernel;
+    let pod_dirs = request
+        .pods
+        .iter()
+        .zip(&collection.pods)
+        .map(|(uid, outcome)| {
+            if !executed(outcome) {
+                return None;
+            }
+            if legacy {
+                worker_dir(&directory, "pod")
+            } else {
+                collection
+                    .pods_dir
+                    .as_ref()
+                    .and_then(|root| worker_dir(&root.path(), uid))
+            }
+        })
+        .collect::<Vec<_>>();
+    let pod_manifests = pod_dirs
+        .iter()
+        .map(|dir| manifest_status(dir.as_deref()))
+        .collect::<Vec<_>>();
+    let kernel_dir = collection
+        .kernel
+        .as_ref()
+        .filter(|outcome| executed(outcome))
+        .and_then(|_| worker_dir(&directory, "kernel"));
+    let kernel_manifest = manifest_status(kernel_dir.as_deref());
+    let mut stages = collection
+        .pods
+        .iter()
+        .zip(&pod_manifests)
+        .map(|(outcome, artifact)| Stage {
             kind: "pod",
-            outcome: &collection.pods[0],
-            artifact: &pod,
-        },
-        Stage {
+            outcome,
+            artifact,
+        })
+        .collect::<Vec<_>>();
+    if let Some(outcome) = &collection.kernel {
+        stages.push(Stage {
             kind: "kernel",
-            outcome: &kernel_outcome,
-            artifact: &kernel,
-        },
-    ];
+            outcome,
+            artifact: &kernel_manifest,
+        });
+    }
     let status = result(
         &stages,
         || {
-            pod_dir
-                .as_deref()
-                .is_some_and(|dir| has_pod_memory(dir, pod.as_ref()))
+            // Read the full evidence only when no requested stage completed.
+            pod_dirs
+                .iter()
+                .flatten()
+                .any(|dir| has_pod_memory(dir, manifest(Some(dir)).as_ref()))
                 || kernel_dir
                     .as_deref()
-                    .is_some_and(|dir| has_kernel_memory(dir, kernel.as_ref()))
+                    .is_some_and(|dir| has_kernel_memory(dir, manifest(Some(dir)).as_ref()))
         },
         supervisor::cancellation,
     );
-    let mut report = json!({
-        "schema": 1,
-        "pod_uid": uid,
-        "extended": extended,
-        "pod": stages[0].json(),
-        "kernel": stages[1].json(),
-    });
-    match save(&root, &mut report, status, || root.sync()) {
-        Ok(status) => {
-            println!("kubeDump Result: {}", status.name().to_ascii_uppercase());
-            println!("Run: {}", output.join("run.json").display());
-            Ok(status.code())
+    let mut rows = stages.iter().map(Stage::json).collect::<Vec<_>>();
+    let kernel = if request.kernel {
+        rows.pop().unwrap()
+    } else {
+        Value::Null
+    };
+    let report = if legacy {
+        json!({
+            "schema": 1,
+            "pod_uid": request.pods[0],
+            "extended": request.extended,
+            "pod": rows.pop().unwrap(),
+            "kernel": kernel,
+        })
+    } else {
+        for (row, uid) in rows.iter_mut().zip(&request.pods) {
+            row["pod_uid"] = json!(uid);
+            if !row["manifest"].is_null() {
+                row["manifest"] = json!(format!("pods/{uid}/manifest.json"));
+            }
         }
-        Err(error) => {
-            println!("kubeDump Result: FAILED");
-            Err(format!(
-                "save {}: {error}",
-                output.join("run.json").display()
-            ))
+        json!({
+            "schema": 2,
+            "pods": rows,
+            "extended": request.extended,
+            "kernel": kernel,
+        })
+    };
+    (report, status)
+}
+
+fn replay_pod_output(
+    spool: &OutputDir,
+    entries: &[supervisor::SpoolEntry],
+    request: &CollectionRequest,
+) {
+    let dir = spool.path();
+    for (stream, fd) in [
+        ("stdout", libc::STDOUT_FILENO),
+        ("stderr", libc::STDERR_FILENO),
+    ] {
+        let mut console = Console::new(fd, true).ok();
+        for entry in entries.iter().filter(|entry| entry.stream == stream) {
+            let uid = &request.pods[entry.index];
+            let path = dir.join(format!("{uid}.{stream}"));
+            let Ok(mut file) = open_file(&path) else {
+                continue;
+            };
+            if !entry.owns(&file) {
+                continue;
+            }
+            if let Some(destination) = &mut console
+                && file.metadata().is_ok_and(|metadata| metadata.len() > 0)
+                && writeln!(destination, "PodDump {uid}")
+                    .and_then(|()| io::copy(&mut file, destination).map(|_| ()))
+                    .is_err()
+            {
+                console = None;
+            }
+            if let Err(error) = remove_owned(&path, &file) {
+                diagnostic(format_args!("kubedump: remove Pod output spool: {error}\n"));
+            }
         }
     }
+    let path = request.output.join(supervisor::POD_OUTPUT_DIR);
+    if let Err(error) = spool.verify_location().and_then(|()| fs::remove_dir(path)) {
+        diagnostic(format_args!(
+            "kubedump: remove Pod output directory: {error}\n"
+        ));
+    }
+}
+
+pub fn run(request: &CollectionRequest) -> Result<i32, String> {
+    let collection = supervisor::collect(
+        &request.pods,
+        &request.output,
+        request.kernel,
+        request.extended,
+    )?;
+    let (mut report, status) = make_report(request, &collection);
+    let root = &collection.root;
+    let saved = save(root, &mut report, status, || {
+        if let Some(pods_dir) = &collection.pods_dir {
+            pods_dir.sync()?;
+        }
+        root.sync()
+    });
+    // A failed save can precede the usual cancellation boundary. Seal it
+    // before any replay so signals during display can stop output.
+    supervisor::finalize_cancellation();
+    supervisor::begin_display();
+    if let Some(spool) = &collection.spool {
+        replay_pod_output(spool, &collection.spool_entries, request);
+    }
+    let path = request.output.join("run.json");
+    let status = match &saved {
+        Ok(status) => *status,
+        Err(error) => {
+            diagnostic(format_args!("kubedump: save {}: {error}\n", path.display()));
+            RunStatus::Failed
+        }
+    };
+    if let Ok(mut output) = Console::new(libc::STDOUT_FILENO, true) {
+        let _ = writeln!(
+            output,
+            "kubeDump Result: {}",
+            status.name().to_ascii_uppercase()
+        );
+        if saved.is_ok() {
+            let _ = writeln!(output, "Run: {}", path.display());
+        }
+    }
+    Ok(status.code())
 }
 
 #[cfg(test)]
