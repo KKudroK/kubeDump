@@ -60,7 +60,7 @@ impl Stage<'_> {
     fn json(&self) -> Value {
         let (executed, fallback, exit_code, signal, error) = match self.outcome {
             None => (false, "not_run", None, None, None),
-            Some(Err(WorkerError::Launch(error))) => (
+            Some(Err(WorkerError::Launch(error) | WorkerError::Output(error))) => (
                 false,
                 "failed",
                 None,
@@ -183,8 +183,10 @@ fn save(
     saved
 }
 
-pub fn run(uid: &str, output: &Path, extended: bool) -> Result<i32, String> {
-    let (root, outcomes) = supervisor::collect(uid, output, extended)?;
+pub fn run(uid: &String, output: &Path, extended: bool) -> Result<i32, String> {
+    let collection = supervisor::collect(std::slice::from_ref(uid), output, true, extended)?;
+    let root = collection.root;
+    let kernel_outcome = collection.kernel.unwrap();
     let directory = root.path();
     let pod_dir = worker_dir(&directory, "pod");
     let kernel_dir = worker_dir(&directory, "kernel");
@@ -193,12 +195,12 @@ pub fn run(uid: &str, output: &Path, extended: bool) -> Result<i32, String> {
     let stages = [
         Stage {
             kind: "pod",
-            outcome: &outcomes.pod,
+            outcome: &collection.pods[0],
             artifact: &pod,
         },
         Stage {
             kind: "kernel",
-            outcome: &outcomes.kernel,
+            outcome: &kernel_outcome,
             artifact: &kernel,
         },
     ];

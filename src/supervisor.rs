@@ -1,6 +1,8 @@
 use kerneldump::OutputDir;
 use std::{
-    io,
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicI32, Ordering},
@@ -8,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+const MAX_POD_CHILDREN: usize = 4;
 const FINALIZING: i32 = -1;
 static CANCELLED_BY: AtomicI32 = AtomicI32::new(0);
 
@@ -57,12 +60,13 @@ enum Worker {
 #[derive(Debug)]
 pub enum WorkerError {
     Launch(io::Error),
+    Output(io::Error),
     Wait(io::Error),
 }
 
 pub type Outcome = Option<Result<ExitStatus, WorkerError>>;
 
-pub struct Outcomes {
+struct Outcomes {
     pub pod: Outcome,
     pub kernel: Outcome,
 }
@@ -75,7 +79,7 @@ fn collect_in_order(
         if cancelled() { None } else { launch(worker) }
     };
     let pod = next(Worker::Pod);
-    let kernel = if matches!(pod, Some(Err(WorkerError::Wait(_)))) {
+    let kernel = if prevents_launch(&pod) {
         None
     } else {
         next(Worker::Kernel)
@@ -83,26 +87,101 @@ fn collect_in_order(
     Outcomes { pod, kernel }
 }
 
-fn wait_for(mut child: Child) -> io::Result<ExitStatus> {
-    let mut forwarded = false;
+fn prevents_launch(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Some(Err(WorkerError::Wait(_) | WorkerError::Output(_)))
+    )
+}
+
+struct ActiveChild {
+    index: usize,
+    child: Child,
+    forwarded: Option<i32>,
+}
+
+fn poll(child: &mut Child) -> io::Result<Option<ExitStatus>> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => (),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            result => return result,
         }
-        if !forwarded && let Some(signal) = cancellation() {
-            forwarded = true;
-            // Only signal the child while it is still ours to reap.
-            if unsafe { libc::kill(child.id() as i32, signal) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    eprintln!("kubedump: forward cancellation: {error}");
+    }
+}
+
+fn run_children(
+    count: usize,
+    limit: usize,
+    mut start: impl FnMut(usize) -> Option<Result<Child, WorkerError>>,
+    cancelled: impl Fn() -> Option<i32>,
+) -> Vec<Outcome> {
+    let mut outcomes = (0..count).map(|_| None).collect::<Vec<_>>();
+    let mut active: Vec<ActiveChild> = Vec::new();
+    let mut next = 0;
+    let mut abort = false;
+    let mut stop = false;
+    loop {
+        active.retain_mut(|worker| {
+            let outcome = match poll(&mut worker.child) {
+                Ok(None) => return true,
+                Ok(Some(status)) => Ok(status),
+                Err(error) => {
+                    // An unrecoverable wait error leaves this worker's lifetime unknown.
+                    // Do not signal its PID or start another collection phase.
+                    abort = true;
+                    Err(WorkerError::Wait(error))
+                }
+            };
+            outcomes[worker.index] = Some(outcome);
+            false
+        });
+        if let Some(signal) = cancelled().or(abort.then_some(libc::SIGTERM)) {
+            stop = true;
+            for worker in &mut active {
+                if worker.forwarded == Some(signal) {
+                    continue;
+                }
+                worker.forwarded = Some(signal);
+                // We still own the waitable child and have not reaped its PID.
+                if unsafe { libc::kill(worker.child.id() as i32, signal) } != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        let _ = writeln!(io::stderr(), "kubedump: forward cancellation: {error}");
+                    }
                 }
             }
         }
-        thread::sleep(Duration::from_millis(10));
+        if active.is_empty() && (next == count || stop) {
+            return outcomes;
+        }
+
+        let mut spawned = false;
+        while !stop && active.len() < limit && next < count {
+            let index = next;
+            next += 1;
+            match start(index) {
+                Some(Ok(child)) => {
+                    active.push(ActiveChild {
+                        index,
+                        child,
+                        forwarded: None,
+                    });
+                    spawned = true;
+                }
+                Some(Err(error)) => {
+                    outcomes[index] = Some(Err(error));
+                    abort = prevents_launch(&outcomes[index]);
+                    stop = abort;
+                }
+                None => stop = true,
+            }
+            if cancelled().is_some() {
+                stop = true;
+            }
+        }
+        if !spawned && !active.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -118,47 +197,153 @@ fn start_if_active<T>(
     if cancelled() { None } else { Some(start()) }
 }
 
-pub fn collect(uid: &str, output: &Path, extended: bool) -> Result<(OutputDir, Outcomes), String> {
+pub struct Collection {
+    pub root: OutputDir,
+    pub pods_dir: Option<OutputDir>,
+    pub spool: Option<OutputDir>,
+    pub pods: Vec<Outcome>,
+    pub kernel: Option<Outcome>,
+}
+
+impl Collection {
+    fn verify_location(&self) -> io::Result<()> {
+        self.root.verify_location()?;
+        for directory in self.pods_dir.iter().chain(&self.spool) {
+            directory.verify_location()?;
+        }
+        Ok(())
+    }
+}
+
+fn spool_file(spool: &OutputDir, uid: &str, stream: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(spool.path().join(format!("{uid}.{stream}")))
+}
+
+pub fn collect(
+    pods: &[String],
+    output: &Path,
+    kernel: bool,
+    extended: bool,
+) -> Result<Collection, String> {
     install_signals().map_err(|error| format!("install cancellation handlers: {error}"))?;
     let root = OutputDir::create(output)
         .map_err(|error| format!("create output directory {}: {error}", output.display()))?;
-    let outcomes = collect_in_order(
-        || cancellation().is_some(),
-        |worker| {
-            if let Err(error) = root.verify_location() {
-                return Some(Err(WorkerError::Launch(error)));
-            }
-            let mut command = Command::new("/proc/self/exe");
-            let label = match worker {
-                Worker::Pod => {
-                    command.args(["__pod", "--pod", uid]);
-                    command.arg("--output").arg(output.join("pod"));
-                    "[1/2] PodDump"
-                }
-                Worker::Kernel => {
-                    command
-                        .arg("__kernel")
-                        .arg("--output")
-                        .arg(output.join("kernel"));
-                    if extended {
-                        command.arg("--extended");
+    let legacy = pods.len() == 1 && kernel;
+    let mut collection = Collection {
+        root,
+        pods_dir: None,
+        spool: None,
+        pods: Vec::new(),
+        kernel: None,
+    };
+    let setup = (|| {
+        if !legacy && !pods.is_empty() {
+            collection.pods_dir = Some(OutputDir::create(&output.join("pods"))?);
+        }
+        if pods.len() > 1 {
+            collection.spool = Some(OutputDir::create(&output.join(".pod-output"))?);
+        }
+        Ok::<(), io::Error>(())
+    })();
+    if let Err(error) = setup {
+        collection.pods = (0..pods.len()).map(|_| None).collect();
+        collection.pods[0] = Some(Err(WorkerError::Output(error)));
+        collection.kernel = kernel.then_some(None);
+        return Ok(collection);
+    }
+    let total = pods.len() + usize::from(kernel);
+    let launch = |worker: Worker, index: usize| {
+        let label = match worker {
+            Worker::Pod if pods.len() > 1 => format!("PodDump {}", pods[index]),
+            Worker::Pod => "PodDump".into(),
+            Worker::Kernel => "KernelDump".into(),
+        };
+        let build = start_if_active(
+            || cancellation().is_some(),
+            || {
+                let _ = writeln!(io::stderr(), "[{}/{}] {label}", index + 1, total);
+            },
+            || {
+                collection.verify_location().map_err(WorkerError::Output)?;
+                let mut command = Command::new("/proc/self/exe");
+                match worker {
+                    Worker::Pod => {
+                        let uid = pods[index].as_str();
+                        let dir = if legacy {
+                            output.join("pod")
+                        } else {
+                            output.join("pods").join(uid)
+                        };
+                        command
+                            .args(["__pod", "--pod", uid])
+                            .arg("--output")
+                            .arg(dir);
+                        if let Some(spool) = &collection.spool {
+                            command
+                                .stdout(
+                                    spool_file(spool, uid, "stdout")
+                                        .map_err(WorkerError::Launch)?,
+                                )
+                                .stderr(
+                                    spool_file(spool, uid, "stderr")
+                                        .map_err(WorkerError::Launch)?,
+                                );
+                        }
                     }
-                    "[2/2] KernelDump"
+                    Worker::Kernel => {
+                        command
+                            .args(["__kernel", "--output"])
+                            .arg(output.join("kernel"));
+                        if extended {
+                            command.arg("--extended");
+                        }
+                    }
                 }
-            };
-            start_if_active(
-                || cancellation().is_some(),
-                || eprintln!("{label}"),
-                || {
-                    command
-                        .spawn()
-                        .map_err(WorkerError::Launch)
-                        .and_then(|child| wait_for(child).map_err(WorkerError::Wait))
-                },
-            )
-        },
-    );
-    Ok((root, outcomes))
+                Ok(command)
+            },
+        )?;
+        if cancellation().is_some() {
+            return None;
+        }
+        Some(build.and_then(|mut command| command.spawn().map_err(WorkerError::Launch)))
+    };
+
+    let run_one = |worker, index| {
+        run_children(1, 1, |_| launch(worker, index), cancellation)
+            .pop()
+            .flatten()
+    };
+    if legacy {
+        let outcomes = collect_in_order(
+            || cancellation().is_some(),
+            |worker| {
+                let index = usize::from(worker == Worker::Kernel);
+                run_one(worker, index)
+            },
+        );
+        collection.pods = vec![outcomes.pod];
+        collection.kernel = Some(outcomes.kernel);
+    } else {
+        let outcomes = run_children(
+            pods.len(),
+            MAX_POD_CHILDREN,
+            |index| launch(Worker::Pod, index),
+            cancellation,
+        );
+        collection.kernel = kernel.then(|| {
+            if outcomes.iter().any(prevents_launch) {
+                None
+            } else {
+                run_one(Worker::Kernel, pods.len())
+            }
+        });
+        collection.pods = outcomes;
+    }
+    Ok(collection)
 }
 
 #[cfg(test)]
