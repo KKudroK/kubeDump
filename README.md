@@ -66,8 +66,6 @@ The terminal shows the collectors’ output and the overall result. When multipl
 
 Requests for one Pod and the kernel use schema 1 with `pod_uid`, `pod`, and `kernel`. The other combinations use schema 2 with a `pods` array and a `kernel` field. In schema 2, `pods` follows input order and is empty for kernel-only runs. For Pods-only runs, `kernel` is `null`. A requested stage cancelled before launch is recorded as `executed: false` and `status: "not_run"`.
 
-In both schemas, `extended` is `true` when kernel collection is requested and `false` for Pods-only requests.
-
 Retained partial artifacts may have a `.partial` suffix. Capture times can differ across processes and between the Pod and kernel collections.
 
 | Exit code | Overall status | Meaning |

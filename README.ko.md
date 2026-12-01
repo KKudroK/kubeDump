@@ -66,8 +66,6 @@ sudo ./kubedump --pod "$POD_A" --pod "$POD_B" --output /var/tmp/kubedump-combine
 
 단일 Pod와 커널을 함께 요청하면 기존 스키마 1의 `pod_uid`, `pod`, `kernel` 필드를 사용합니다. 다른 조합은 스키마 2의 `pods` 배열과 `kernel` 필드를 사용합니다. 스키마 2의 `pods`는 입력 순서이며, 커널만 요청하면 빈 배열입니다. Pod만 요청하면 `kernel`은 `null`입니다. 요청했지만 시작 전 취소된 단계는 `executed: false`와 `status: "not_run"`으로 기록합니다.
 
-두 스키마의 `extended`는 커널 수집 요청 시 `true`, Pod 전용 요청 시 `false`입니다.
-
 부분 수집 파일은 `.partial` 확장자로 남을 수 있습니다. 수집 시점은 대상 프로세스마다 달라질 수 있으며 Pod와 커널 수집도 서로 다른 시점에 이루어집니다.
 
 | 종료 코드 | 전체 상태 | 의미 |

@@ -271,7 +271,6 @@ fn make_report(
         json!({
             "schema": 1,
             "pod_uid": request.pods[0],
-            "extended": request.kernel,
             "pod": rows.pop().unwrap(),
             "kernel": kernel,
         })
@@ -285,7 +284,6 @@ fn make_report(
         json!({
             "schema": 2,
             "pods": rows,
-            "extended": request.kernel,
             "kernel": kernel,
         })
     };
