@@ -6,6 +6,7 @@ mod report;
 mod supervisor;
 
 use std::{
+    collections::HashSet,
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -52,6 +53,90 @@ fn check_new_output(path: &Path) -> Result<(), String> {
     }
 }
 
+struct CollectionRequest {
+    pods: Vec<String>,
+    kernel: bool,
+    extended: bool,
+    output: PathBuf,
+}
+
+fn parse_request(mode: Mode, args: &[&str]) -> Result<CollectionRequest, String> {
+    let mut rest = args.iter().copied();
+    let mut pods = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skip_pods = false;
+    let mut kernel = mode != Mode::Pod;
+    let mut output = None;
+    let mut extended = false;
+    while let Some(argument) = rest.next() {
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (argument, None),
+        };
+        match flag {
+            "--pod" if mode != Mode::Kernel => {
+                if mode == Mode::Pod && !pods.is_empty() {
+                    return Err("duplicate option: --pod".into());
+                }
+                let value = take_value(flag, inline, &mut rest)?;
+                if mode == Mode::Public && value == "none" {
+                    if skip_pods {
+                        return Err("duplicate option: --pod".into());
+                    }
+                    skip_pods = true;
+                } else {
+                    let uid = value.to_ascii_lowercase();
+                    poddump::valid_uid(&uid)?;
+                    if !seen.insert(uid.clone()) {
+                        return Err("duplicate option: --pod".into());
+                    }
+                    pods.push(uid);
+                }
+            }
+            "--kernel" if mode == Mode::Public => {
+                if !kernel {
+                    return Err("duplicate option: --kernel".into());
+                }
+                if take_value(flag, inline, &mut rest)? != "none" {
+                    return Err("invalid value: --kernel (expected none)".into());
+                }
+                kernel = false;
+            }
+            "--output" => {
+                if output.is_some() {
+                    return Err("duplicate option: --output".into());
+                }
+                output = Some(PathBuf::from(take_value(flag, inline, &mut rest)?));
+            }
+            "--extended" if mode != Mode::Pod && inline.is_none() => {
+                if extended {
+                    return Err("duplicate option: --extended".into());
+                }
+                extended = true;
+            }
+            _ => return Err(format!("unknown option: {argument}")),
+        }
+    }
+    if skip_pods && !pods.is_empty() {
+        return Err("--pod none cannot be combined with a Pod UID".into());
+    }
+    if mode != Mode::Kernel && pods.is_empty() && !skip_pods {
+        return Err("--pod is required".into());
+    }
+    if extended && !kernel {
+        return Err("--extended requires kernel collection".into());
+    }
+    if pods.is_empty() && !kernel {
+        return Err("at least one collector must be selected".into());
+    }
+    Ok(CollectionRequest {
+        pods,
+        kernel,
+        extended,
+        output: output.ok_or("--output is required")?,
+    })
+}
+
 fn run(args: &[&str]) -> Result<i32, String> {
     match args {
         [] | ["-h" | "--help"] => {
@@ -69,56 +154,29 @@ fn run(args: &[&str]) -> Result<i32, String> {
         ["__kernel", rest @ ..] => (Mode::Kernel, rest),
         _ => (Mode::Public, args),
     };
-    let mut rest = args.iter().copied();
-    let mut pod = None;
-    let mut output = None;
-    let mut extended = false;
-    while let Some(argument) = rest.next() {
-        let (flag, inline) = match argument.split_once('=') {
-            Some((flag, value)) => (flag, Some(value)),
-            None => (argument, None),
-        };
-        match flag {
-            "--pod" if mode != Mode::Kernel => {
-                if pod.is_some() {
-                    return Err("duplicate option: --pod".into());
-                }
-                let uid = take_value(flag, inline, &mut rest)?.to_ascii_lowercase();
-                poddump::valid_uid(&uid)?;
-                pod = Some(uid);
-            }
-            "--output" => {
-                if output.is_some() {
-                    return Err("duplicate option: --output".into());
-                }
-                output = Some(PathBuf::from(take_value(flag, inline, &mut rest)?));
-            }
-            "--extended" if mode != Mode::Pod && inline.is_none() => {
-                if extended {
-                    return Err("duplicate option: --extended".into());
-                }
-                extended = true;
-            }
-            _ => return Err(format!("unknown option: {argument}")),
-        }
-    }
-    if mode != Mode::Kernel && pod.is_none() {
-        return Err("--pod is required".into());
-    }
-    let output = output.ok_or("--output is required")?;
+    let CollectionRequest {
+        pods,
+        kernel,
+        extended,
+        output,
+    } = parse_request(mode, args)?;
     check_new_output(&output)?;
     match mode {
         Mode::Public => {
+            let ([uid], true) = (pods.as_slice(), kernel) else {
+                return Err("this build only runs single-Pod and kernel collection".into());
+            };
             #[cfg(target_os = "linux")]
             {
-                report::run(&pod.ok_or("--pod is required")?, &output, extended)
+                report::run(uid, &output, extended)
             }
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = uid;
                 Err("collection requires Linux".into())
             }
         }
-        Mode::Pod => match poddump::run(&pod.ok_or("--pod is required")?, &output) {
+        Mode::Pod => match poddump::run(&pods[0], &output) {
             Ok(code) => Ok(code),
             Err(error) => {
                 eprintln!("PodDump: {error}");
